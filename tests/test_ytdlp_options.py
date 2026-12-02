@@ -26,6 +26,9 @@ if "--cookies" in args:
         with open(os.environ["FAKE_JAR_MODES"], "a") as m:
             m.write("%o %o\n" % (os.stat(jar).st_mode & 0o777, os.stat(os.path.dirname(jar)).st_mode & 0o777)
                     if os.path.exists(jar) else "missing\n")
+    pid_file = os.path.join(os.path.dirname(jar), "pid")
+    if os.environ.get("FAKE_JAR_PIDS") and os.path.exists(pid_file):
+        shutil.copyfile(pid_file, os.environ["FAKE_JAR_PIDS"])
     if "--cookies-from-browser" in args and os.environ.get("FAKE_BROWSER_FAIL"):
         print("ERROR: could not find firefox cookies database in '/nope'", file=sys.stderr); sys.exit(1)
     if "--cookies-from-browser" in args:
@@ -190,6 +193,26 @@ class CookiesAndPassThroughTests(OptionsTest):
         self.assertIn("Stage 4", r.stderr)
         self.assertTrue([c for c in self.url_calls() if "--cookies-from-browser" in c])
         self.assertEqual(self.jar_dirs(), [])
+
+    def test_a_jar_left_by_a_killed_run_is_removed_and_a_live_one_kept(self):
+        cache = self.home / ".cache" / "yt-watch"
+        dead = cache / ".cookies.dead01"
+        live = cache / ".cookies.live01"
+        for d, pid in ((dead, "2147480000"), (live, str(os.getpid()))):
+            d.mkdir(parents=True)
+            (d / "cookies.txt").write_text("# Netscape HTTP Cookie File\n")
+            (d / "pid").write_text(pid + "\n")
+        r = self.run_script("https://example.com/v/clip", "--out", self.root / "out", "--no-whisper")
+        self.assertEqual(r.returncode, 0, r.log[-1500:])
+        self.assertFalse(dead.exists(), "a jar whose run is gone must be deleted")
+        self.assertTrue(live.exists(), "a jar of a run still going must be kept")
+
+    def test_the_jar_records_its_runs_pid(self):
+        pids = self.root / "pids"
+        r = self.run_script("https://example.com/v/clip", "--out", self.root / "out", "--no-whisper",
+                            "--cookies-from-browser", "chrome", FAKE_JAR_PIDS=str(pids))
+        self.assertEqual(r.returncode, 0, r.log[-1500:])
+        self.assertTrue(pids.exists() and pids.read_text().strip(), "no pid file in the jar folder")
 
     def test_a_failed_browser_read_is_reported(self):
         r = self.run_script("https://example.com/v/clip", "--out", self.root / "out", "--no-whisper",

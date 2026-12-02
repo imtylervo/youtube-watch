@@ -2,6 +2,10 @@
 
 Versions follow [semver](https://semver.org): major = breaking CLI or output change, minor = new feature, patch = fix. The current version is in `VERSION`; each release has a git tag `vX.Y.Z`.
 
+## 4.5.1 (2026-12-02)
+
+- Fix: with `--cookies-from-browser`, the temporary cookie file (every cookie the browser profile holds) stayed in `~/.cache/yt-watch/.cookies.*` when a run was killed outright (SIGKILL, power loss), since only a normal exit or Ctrl-C / SIGTERM deleted it. Each jar folder now records its run's process id, and every run deletes jar folders whose run is gone, or that have no id and are over a day old. A jar of a run still going is kept.
+
 ## 4.5.0 (2026-12-02)
 
 Find what was said in any video you watched, and every run's frames as data.

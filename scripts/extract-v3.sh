@@ -408,9 +408,21 @@ if [[ -f "$URL" ]]; then LOCAL_FILE="$(cd "$(dirname "$URL")" && pwd)/$(basename
 # The browser's cookies are read once into a private jar: a folder only this user can open (700), a
 # file mode 600, deleted when the script ends for any reason. It is never printed or copied elsewhere.
 COOKIE_JAR=""; COOKIE_JAR_DIR=""
+# A run killed outright (SIGKILL, power loss) cannot delete its jar: every run removes jars whose run is
+# gone (its pid no longer exists), or that have no pid and are over a day old.
+for old_jar in "$CACHE_ROOT"/.cookies.*; do
+  [[ -d "$old_jar" && ! -L "$old_jar" ]] || continue
+  old_pid=$(head -1 "$old_jar/pid" 2>/dev/null)
+  if [[ "$old_pid" =~ ^[0-9]+$ ]]; then
+    kill -0 "$old_pid" 2>/dev/null || rm -rf "$old_jar"
+  elif [[ -n "$(find "$old_jar" -maxdepth 0 -mmin +1440 2>/dev/null)" ]]; then
+    rm -rf "$old_jar"
+  fi
+done
 if [[ "$COOKIES_BROWSER_SET" == "1" && -z "$LOCAL_FILE" ]]; then
   COOKIE_JAR_DIR=$(mktemp -d "$CACHE_ROOT/.cookies.XXXXXX") && chmod 700 "$COOKIE_JAR_DIR" \
     || { echo "error: cannot create a private cookie folder in $CACHE_ROOT" >&2; exit 1; }
+  echo "$$" > "$COOKIE_JAR_DIR/pid"
   trap 'rm -rf "$COOKIE_JAR_DIR"' EXIT
   trap 'exit 130' INT
   trap 'exit 143' TERM
