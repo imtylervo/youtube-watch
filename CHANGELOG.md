@@ -13,6 +13,7 @@ Versions follow [semver](https://semver.org): major = breaking CLI or output cha
 - Change: `library.py` takes a run's window from `frames.json` when there is no `run.json` (a live stream or a link of unknown length has none now), so `list` still shows the window of such a part.
 - Fix: a cookie jar folder over a day old is deleted even when its recorded process id is alive (the pid can be reused by an unrelated process).
 - Fix: `--cookies FILE` no longer hands your file to yt-dlp, which rewrites the cookies file it is given (its own header; lines it cannot read are dropped). The file is copied once into the same private jar as `--cookies-from-browser` (folder 700, file 600, pid file, deleted at exit, swept if left behind) and only the copy is passed; your file is unchanged byte for byte.
+- Fix: when several runs added their first videos to a new `library.db` at the same moment, one could see the tables half made and store its video without the search index, so `list` showed it but `search` never found it (the parallel-indexing test failed 8 times in 20). The tables are now checked and made under one write lock (0 failures in 20).
 - Known limitation: a TERM signal sent to the script is acted on only after the yt-dlp call in progress ends (bash runs a trap after the foreground child), so a jar can stay for as long as that call (a download can take minutes); a harness that follows TERM with KILL leaves the jar until the next run of the skill, which deletes it. Not changed here.
 
 ## 4.5.0 (2026-12-02)

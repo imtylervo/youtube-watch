@@ -133,11 +133,17 @@ def open_db(root: Path, write: bool) -> tuple[sqlite3.Connection, bool]:
         if version not in (0, SCHEMA):
             raise LibraryError(f"{path} was made by another version of library.py (format {version}): "
                                "delete it and run `library.py reindex`")
+        # Check and create under one write lock: another run indexing at the same moment must never see
+        # `entries` without `entries_fts` (it would then write rows that search cannot find).
+        if write:
+            con.execute("BEGIN IMMEDIATE")
         tables = {n for (n,) in con.execute("SELECT name FROM sqlite_master WHERE name IN ('entries', 'entries_fts')")}
         if not tables:
             if not write:
                 raise LibraryError("the library is empty: no runs indexed yet")
             return con, create_tables(con)
+        if write:
+            con.commit()
         fts_usable = False
         if "entries_fts" in tables:
             try:
@@ -155,16 +161,18 @@ def open_db(root: Path, write: bool) -> tuple[sqlite3.Connection, bool]:
 
 
 def create_tables(con: sqlite3.Connection) -> bool:
-    con.executescript("""
-        CREATE TABLE IF NOT EXISTS videos (
+    """Runs inside the caller's BEGIN IMMEDIATE; every table appears in one commit."""
+    for stmt in (
+        """CREATE TABLE IF NOT EXISTS videos (
             folder TEXT PRIMARY KEY, video_id TEXT NOT NULL, url TEXT, title TEXT, duration INTEGER,
-            watched TEXT, win_from INTEGER, win_to INTEGER, signature TEXT);
-        CREATE INDEX IF NOT EXISTS videos_id ON videos(video_id);
-        CREATE TABLE IF NOT EXISTS entries (
+            watched TEXT, win_from INTEGER, win_to INTEGER, signature TEXT)""",
+        "CREATE INDEX IF NOT EXISTS videos_id ON videos(video_id)",
+        """CREATE TABLE IF NOT EXISTS entries (
             id INTEGER PRIMARY KEY, folder TEXT NOT NULL, kind TEXT NOT NULL, t REAL, frame TEXT,
-            orig TEXT NOT NULL, folded TEXT NOT NULL);
-        CREATE INDEX IF NOT EXISTS entries_folder ON entries(folder);
-        """)
+            orig TEXT NOT NULL, folded TEXT NOT NULL)""",
+        "CREATE INDEX IF NOT EXISTS entries_folder ON entries(folder)",
+    ):
+        con.execute(stmt)
     fts = False
     if fts_wanted():
         try:
