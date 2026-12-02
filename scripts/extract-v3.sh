@@ -27,14 +27,15 @@
 #   --out DIR                      Output directory (default $HOME/.cache/yt-watch/<id>). Refused when
 #                                  it already holds files and was not made by this script.
 #   --no-cleanup                   Keep video.mp4 + audio.* + raw whisper output
-#   --cookies FILE                 Netscape cookies.txt for sites behind a login; passed to every yt-dlp
-#                                  call for the video, never copied or printed
+#   --cookies FILE                 Netscape cookies.txt for sites behind a login; copied once into a private
+#                                  temporary jar (deleted at exit) that every yt-dlp call for the video uses,
+#                                  so yt-dlp never rewrites your file; never printed
 #   --cookies-from-browser NAME[:PROFILE]  Read the cookies from a browser (chrome, firefox, safari, ...),
 #                                  once per run, into a private temporary jar deleted at exit
 #   --yt-dlp-arg ARG               One extra yt-dlp argument (repeat for more), added after the skill's own
-#                                  options, so it overrides them. Options that run programs, load other
-#                                  configs/plugins/links, print or write cookies, or write outside the
-#                                  output folder are refused (list at YTDLP_DENIED_LONG)
+#                                  options, so it overrides them. Only the options listed at
+#                                  YTDLP_VALUE_OPTS / YTDLP_FLAG_OPTS are accepted, by exact name; any
+#                                  other option is refused
 #   --vocab "Claude, Nguyễn"       Names/terms Whisper should spell right (repeatable)
 #   --vocab-file FILE              The same, from a text file
 #   --auto-vocab                   No --vocab: hint Whisper with the title, channel and chapter titles
@@ -225,15 +226,15 @@ user_file() {
   fi
   printf '%s/%s\n' "$(cd "$(dirname "$path")" && pwd)" "$(basename "$path")"
 }
-# Cookies go to every yt-dlp call about the video, after the skill's own options.
+# --cookies FILE: set to (--cookies JAR) once the jar below holds a copy of the file; goes to every yt-dlp
+# call about the video, after the skill's own options.
 YTDLP_COOKIES=()
 if [[ "$COOKIES_FILE_SET" == "1" && "$COOKIES_BROWSER_SET" == "1" ]]; then
   echo "error: use either --cookies or --cookies-from-browser, not both" >&2
   exit 1
 fi
 if [[ "$COOKIES_FILE_SET" == "1" ]]; then
-  COOKIES_FILE=$(user_file --cookies "$COOKIES_FILE") || exit 1
-  YTDLP_COOKIES+=(--cookies "$COOKIES_FILE")
+  COOKIES_FILE=$(user_file --cookies "$COOKIES_FILE") || exit 1   # copied into the private jar below
 fi
 if [[ "$COOKIES_BROWSER_SET" == "1" ]]; then
   # BROWSER[+KEYRING][:PROFILE[::CONTAINER]], with a browser yt-dlp can read
@@ -243,46 +244,60 @@ if [[ "$COOKIES_BROWSER_SET" == "1" ]]; then
     exit 1
   fi
 fi
-# --yt-dlp-arg: refused, in every spelling yt-dlp accepts ("--opt=value", any abbreviation of a long
-# option such as --config-loc, and short options, which must stand alone: yt-dlp reads "-xo FILE" as
-# -x -o FILE and "-ofile" as -o file), are options that could
-#   run a program or change what yt-dlp runs: --exec*, --alias, --use-postprocessor, --netrc*,
-#     --downloader*, --external-downloader*, --ffmpeg-location, --postprocessor-args/--ppa, --update*
-#   load another config, plugins, links or saved pages: --config-location(s), --plugin-dirs,
-#     --batch-file, --load-info-json, --load-pages
-#   print or write cookie values, or write outside the output folder: -o/--output, -P/--paths,
-#     --print-traffic, --write-info-json, --write-playlist-metafiles, --dump-pages, --write-pages,
-#     -j/--dump-json, -J/--dump-single-json, --print-json, -O/--print, --print-to-file
-#   pass cookies past the skill's own --cookies / --cookies-from-browser.
-#   point yt-dlp at another JavaScript runtime binary: --js-runtimes (the script picks deno or node).
-YTDLP_DENIED_LONG="--exec --alias --use-postprocessor --netrc --netrc-cmd --netrc-location --downloader
-  --downloader-args --external-downloader --external-downloader-args --ffmpeg-location --postprocessor-args
-  --ppa --update --update-to --config-locations --plugin-dirs --batch-file --load-info-json --load-pages
-  --output --paths --print-traffic --write-info-json --write-playlist-metafiles --dump-pages --write-pages
-  --dump-json --dump-single-json --print-json --print --print-to-file --cookies --cookies-from-browser
-  --js-runtimes"
-YTDLP_DENIED_SHORT="oPaUnjJO"   # -o -P -a -U(--update) -n(--netrc) -j -J -O(--print)
-ytdlp_arg_allowed() {
-  local arg="$1" name denied
-  [[ "$arg" == "--" ]] && return 1
-  if [[ "$arg" == --* ]]; then
-    name="${arg%%=*}"
-    [[ "$name" == --exec* ]] && return 1
-    for denied in $YTDLP_DENIED_LONG; do
-      [[ "$denied" == "$name"* ]] && return 1
-    done
-  elif [[ "$arg" == -?* && ! "$arg" =~ ^-[0-9][0-9.]*$ ]]; then
-    [[ ${#arg} -eq 2 ]] || return 1
-    [[ "$YTDLP_DENIED_SHORT" == *"${arg:1:1}"* ]] && return 1
+# --yt-dlp-arg: an ALLOWLIST (4.5.1). Every other yt-dlp option can print or copy values the skill keeps out of
+# its files (--parse-metadata moves a cookie into the description, --progress-template prints it), write
+# outside the output folder (--no-simulate, --download-archive, --cache-dir), run programs (--exec*,
+# --use-postprocessor, --alias) or load other configs, plugins and links. Names must be exact: yt-dlp
+# also accepts abbreviations of long options and clusters of short ones ("-xo FILE" is -x -o FILE), which
+# is how a denylist gets bypassed. Arity checked against yt-dlp 2026.11.23's own option parser.
+# A value (the next --yt-dlp-arg, or after "=" for long options) is taken as is, except that it may not
+# start with "--". Cookies only go through --cookies / --cookies-from-browser.
+YTDLP_VALUE_OPTS=" --extractor-args --remote-components -S --format-sort --socket-timeout -R --retries
+  --fragment-retries --extractor-retries --retry-sleep --sleep-requests --sleep-interval --max-sleep-interval
+  --limit-rate -r --throttled-rate --proxy --geo-verification-proxy --xff --source-address --impersonate
+  --user-agent --referer --add-headers --concurrent-fragments -N --http-chunk-size "
+YTDLP_FLAG_OPTS=" --format-sort-force --S-force -4 --force-ipv4 -6 --force-ipv6 --no-check-certificates
+  --legacy-server-connect --no-update "
+# Prints why the arguments are refused and returns 1; returns 0 when every one is allowed.
+ytdlp_args_check() {
+  local arg name expect="" opt_re='^-{1,2}[A-Za-z0-9][-A-Za-z0-9]*$'
+  # newlines in the lists are only for reading
+  local values=" ${YTDLP_VALUE_OPTS//$'\n'/ } " flags=" ${YTDLP_FLAG_OPTS//$'\n'/ } "
+  for arg in "$@"; do
+    if [[ -n "$expect" ]]; then
+      if [[ "$arg" == --* ]]; then
+        echo "--yt-dlp-arg '$arg' is not allowed as the value of $expect (a value may not start with --)"; return 1
+      fi
+      expect=""; continue
+    fi
+    name="$arg"
+    [[ "$arg" == --* ]] && name="${arg%%=*}"
+    if ! [[ "$name" =~ $opt_re ]]; then
+      echo "--yt-dlp-arg '$arg' is not allowed: it is not the exact name of an allowed option (abbreviations, attached values and bare words are refused). Ask for the option to be added if you need it."; return 1
+    fi
+    case "$name" in
+      --cookies|--cookies-from-browser)
+        echo "--yt-dlp-arg '$arg' is not allowed: pass cookies with the skill's own --cookies or --cookies-from-browser"; return 1 ;;
+    esac
+    if [[ "$values" == *" $name "* ]]; then
+      [[ "$arg" == "$name" ]] && expect="$arg"
+    elif [[ "$flags" == *" $name "* ]]; then
+      if [[ "$arg" != "$name" ]]; then
+        echo "--yt-dlp-arg '$arg' is not allowed: $name takes no value"; return 1
+      fi
+    else
+      echo "--yt-dlp-arg '$arg' is not allowed: only a short list of yt-dlp options can be passed (see SKILL.md). Ask for the option to be added if you need it."; return 1
+    fi
+  done
+  if [[ -n "$expect" ]]; then
+    echo "--yt-dlp-arg '$expect' is not allowed without a value: give the value as the next --yt-dlp-arg (or write $expect=VALUE)"; return 1
   fi
   return 0
 }
-for arg in ${YTDLP_USER_ARGS[@]+"${YTDLP_USER_ARGS[@]}"}; do
-  if ! ytdlp_arg_allowed "$arg"; then
-    echo "error: --yt-dlp-arg '$arg' is not allowed: it could run a program, load another config, plugins or links, print or write cookie values, or write outside the output folder (cookies: use --cookies or --cookies-from-browser). Short options must stand alone (pass -f and its value as two --yt-dlp-arg)." >&2
-    exit 1
-  fi
-done
+if ! YTDLP_WHY=$(ytdlp_args_check ${YTDLP_USER_ARGS[@]+"${YTDLP_USER_ARGS[@]}"}); then
+  echo "error: $YTDLP_WHY" >&2
+  exit 1
+fi
 # The user's own vocabulary for Whisper: read now, so a bad file stops the run before any work.
 VOCAB_HINT=""
 if [[ "$VOCAB_FILE_SET" == "1" ]]; then
@@ -405,30 +420,41 @@ LOCAL_FILE=""
 if [[ -f "$URL" ]]; then LOCAL_FILE="$(cd "$(dirname "$URL")" && pwd)/$(basename "$URL")"; fi
 [[ -z "$LOCAL_FILE" ]] && ytdlp_preflight
 
-# The browser's cookies are read once into a private jar: a folder only this user can open (700), a
-# file mode 600, deleted when the script ends for any reason. It is never printed or copied elsewhere.
+# Cookies live in a private jar: a folder only this user can open (700) with a file mode 600, deleted when
+# the script ends for any reason, never printed or copied elsewhere. --cookies-from-browser: the browser's
+# cookies are read into it once. --cookies FILE: the file is copied into it, because yt-dlp rewrites the
+# cookies file it is given (header, dropped lines): the user's own file is never passed to yt-dlp.
 COOKIE_JAR=""; COOKIE_JAR_DIR=""
 # A run killed outright (SIGKILL, power loss) cannot delete its jar: every run removes jars whose run is
-# gone (its pid no longer exists), or that have no pid and are over a day old.
+# gone (its pid no longer exists), that are over a day old (a pid can be reused by an unrelated process),
+# or that have no pid and are over a day old.
 for old_jar in "$CACHE_ROOT"/.cookies.*; do
   [[ -d "$old_jar" && ! -L "$old_jar" ]] || continue
+  if [[ -n "$(find "$old_jar" -maxdepth 0 -mmin +1440 2>/dev/null)" ]]; then
+    rm -rf "$old_jar"
+    continue
+  fi
   old_pid=$(head -1 "$old_jar/pid" 2>/dev/null)
   if [[ "$old_pid" =~ ^[0-9]+$ ]]; then
     kill -0 "$old_pid" 2>/dev/null || rm -rf "$old_jar"
-  elif [[ -n "$(find "$old_jar" -maxdepth 0 -mmin +1440 2>/dev/null)" ]]; then
-    rm -rf "$old_jar"
   fi
 done
-if [[ "$COOKIES_BROWSER_SET" == "1" && -z "$LOCAL_FILE" ]]; then
+if [[ ( "$COOKIES_BROWSER_SET" == "1" || "$COOKIES_FILE_SET" == "1" ) && -z "$LOCAL_FILE" ]]; then
   COOKIE_JAR_DIR=$(mktemp -d "$CACHE_ROOT/.cookies.XXXXXX") && chmod 700 "$COOKIE_JAR_DIR" \
     || { echo "error: cannot create a private cookie folder in $CACHE_ROOT" >&2; exit 1; }
   echo "$$" > "$COOKIE_JAR_DIR/pid"
   trap 'rm -rf "$COOKIE_JAR_DIR"' EXIT
   trap 'exit 130' INT
   trap 'exit 143' TERM
-  COOKIE_JAR="$COOKIE_JAR_DIR/cookies.txt"
-  (umask 077 && printf '# Netscape HTTP Cookie File\n' > "$COOKIE_JAR") \
-    || { echo "error: cannot create $COOKIE_JAR" >&2; exit 1; }
+  if [[ "$COOKIES_BROWSER_SET" == "1" ]]; then
+    COOKIE_JAR="$COOKIE_JAR_DIR/cookies.txt"   # filled by the first yt-dlp call (see yt-dlp() above)
+    (umask 077 && printf '# Netscape HTTP Cookie File\n' > "$COOKIE_JAR") \
+      || { echo "error: cannot create $COOKIE_JAR" >&2; exit 1; }
+  else
+    (umask 077 && cat "$COOKIES_FILE" > "$COOKIE_JAR_DIR/cookies.txt") \
+      || { echo "error: cannot copy the --cookies file into a private folder in $CACHE_ROOT" >&2; exit 1; }
+    YTDLP_COOKIES=(--cookies "$COOKIE_JAR_DIR/cookies.txt")
+  fi
 fi
 
 # id + the video's own language (decides the real subtitle track; "NA" = unknown)
@@ -463,6 +489,10 @@ else
   VID_ID="video"; VIDEO_LANG="NA"; META_DURATION=""
 fi
 [[ "$META_DURATION" =~ ^[0-9]+(\.[0-9]+)?$ ]] || META_DURATION=0   # NA for live streams
+# A link whose length is unknown (live stream, premiere, some direct links) may be longer next time, so the
+# run is not recorded for reuse (see run.json below). META_DURATION is changed later (--to, ffprobe).
+RECORD_RUN=1
+[[ -z "$LOCAL_FILE" && "${META_DURATION%.*}" == "0" ]] && RECORD_RUN=0
 [[ -z "$VID_ID" ]] && VID_ID="video"
 # Metadata blocked: take the id from a YouTube URL, so parallel runs never share (and overwrite) "video/" (2/11).
 if [[ "$VID_ID" == "video" && "$URL" =~ (v=|youtu\.be/|shorts/|live/|embed/)([A-Za-z0-9_-]{11}) ]]; then VID_ID="${BASH_REMATCH[2]}"; fi
@@ -541,11 +571,12 @@ rm -f "$OUT/audio.m4a" "$OUT/audio.m4a.part" "$OUT/audio.m4a.ytdl" "$OUT/audio.w
 
 # The author's own title, description and chapters (best effort): names that automatic
 # captions get wrong are usually spelled right here. yt-dlp copies the cookies a format's own site
-# needs into formats[].cookies; drop every "cookies"/"Cookie" key so no cookie value lands on disk.
+# needs into formats[].cookies, and the request headers (the user's --add-headers values too) into
+# http_headers; drop every "cookies"/"Cookie"/"http_headers" key, at any depth, so none lands on disk.
 STRIP_COOKIES_PY="import json, sys
 def strip(o):
     if isinstance(o, dict):
-        return {k: strip(v) for k, v in o.items() if k.lower() not in ('cookies', 'cookie')}
+        return {k: strip(v) for k, v in o.items() if k.lower() not in ('cookies', 'cookie', 'http_headers')}
     if isinstance(o, list):
         return [strip(v) for v in o]
     return o
@@ -556,6 +587,14 @@ if [[ -n "$LOCAL_FILE" ]]; then
 elif ! yt-dlp --dump-single-json --skip-download --no-playlist --no-warnings -- "$URL" 2>/dev/null \
      | py_inline "$STRIP_COOKIES_PY" > "$OUT/meta.json" 2>/dev/null; then
   rm -f "$OUT/meta.json"
+fi
+
+# A live stream (or one that was) keeps growing: never reuse its transcript and frames.
+if [[ -s "$OUT/meta.json" ]] && py_inline "import json, sys
+try: m = json.load(open(sys.argv[1], encoding='utf-8'))
+except Exception: sys.exit(1)
+sys.exit(0 if isinstance(m, dict) and (m.get('is_live') is True or m.get('was_live') is True) else 1)" "$OUT/meta.json"; then
+  RECORD_RUN=0
 fi
 
 # --comments: the top N comments, each with up to 3 replies (YouTube: "max_comments" is
@@ -608,7 +647,7 @@ fi
 YTDLP_ARGS_SUM=""
 [[ ${#YTDLP_USER_ARGS[@]} -gt 0 ]] && YTDLP_ARGS_SUM=$(short_hash "$(printf '%s\n' "${YTDLP_USER_ARGS[@]}")")
 RUN_SETTINGS=("id=$VID_ID" "quality=$QUALITY" "max_frames=$MAX_FRAMES" "from=$FROM_SEC" "to=$TO_SEC"
-              "dense=$DENSE" "ocr=$WANT_OCR" "whisper=$WANT_WHISPER" "whisper_model=$WHISPER_MODEL"
+              "dense=$DENSE" "ocr=$WANT_OCR" "keep_heavy=$KEEP_HEAVY" "whisper=$WANT_WHISPER" "whisper_model=$WHISPER_MODEL"
               "prefer_whisper=$PREFER_WHISPER" "vocab=$VOCAB_HINT" "auto_vocab=$AUTO_VOCAB"
               "yt_dlp_args=$YTDLP_ARGS_SUM"
               "skill_version=$(cat "$SCRIPT_DIR/../VERSION" 2>/dev/null || echo unknown)")
@@ -1028,10 +1067,20 @@ run_py "$SCRIPT_DIR/make-frames-json.py" "$OUT" --video-id "$VID_ID" --duration 
     --resolution "$RESOLUTION" "${RUN_SETTINGS[@]}" \
   && echo "→ frames.json:     $OUT/frames.json" \
   || echo "⚠ could not write $OUT/frames.json — going on without it" >&2
-# This run is complete: record its settings, so a rerun with the same ones can reuse the work.
-run_py "$SCRIPT_DIR/run-state.py" write "$OUT" --resolution "$RESOLUTION" \
-    ${RUN_LOCAL[@]+"${RUN_LOCAL[@]}"} "${RUN_SETTINGS[@]}" \
-  || echo "⚠ could not write $OUT/run.json — the next run will redo everything" >&2
+# This run is complete: record its settings, so a rerun with the same ones can reuse the work. Not for a run
+# without frames (nothing to reuse: the next run must try again), nor for a live stream or a link of
+# unknown length (it may have grown).
+if [[ "$ACTUAL_FRAMES" -lt 1 ]]; then
+  echo "⚠ no frames were extracted — this run is not recorded, so the next run redoes it" >&2
+  rm -f "$OUT/run.json"
+elif [[ "$RECORD_RUN" == "0" ]]; then
+  echo "→ live stream or unknown length: this run is not recorded, so the next run redoes it"
+  rm -f "$OUT/run.json"
+else
+  run_py "$SCRIPT_DIR/run-state.py" write "$OUT" --resolution "$RESOLUTION" \
+      ${RUN_LOCAL[@]+"${RUN_LOCAL[@]}"} "${RUN_SETTINGS[@]}" \
+    || echo "⚠ could not write $OUT/run.json — the next run will redo everything" >&2
+fi
 # Add the finished run to the library (a search over every video watched). Never fails the run.
 run_py "$SCRIPT_DIR/library.py" --root "$CACHE_ROOT" index "$OUT" >/dev/null \
   || echo "⚠ could not add this run to the library (library.db) — search will not find it until \`library.py reindex\`" >&2

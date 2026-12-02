@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+import time
 import unittest
 
 from test_correctness import PipelineTest, make_clip
@@ -26,6 +27,11 @@ if "--cookies" in args:
         with open(os.environ["FAKE_JAR_MODES"], "a") as m:
             m.write("%o %o\n" % (os.stat(jar).st_mode & 0o777, os.stat(os.path.dirname(jar)).st_mode & 0o777)
                     if os.path.exists(jar) else "missing\n")
+    if os.environ.get("FAKE_JAR_SNAPSHOT") and not os.path.exists(os.environ["FAKE_JAR_SNAPSHOT"]):
+        shutil.copyfile(jar, os.environ["FAKE_JAR_SNAPSHOT"])
+    if os.environ.get("FAKE_REWRITE_COOKIES"):   # what yt-dlp does with the file it is given
+        with open(jar, "a") as f:
+            f.write("# rewritten by yt-dlp\n")
     pid_file = os.path.join(os.path.dirname(jar), "pid")
     if os.environ.get("FAKE_JAR_PIDS") and os.path.exists(pid_file):
         shutil.copyfile(pid_file, os.environ["FAKE_JAR_PIDS"])
@@ -122,8 +128,8 @@ class OptionsTest(PipelineTest):
 
 
 class CookiesAndPassThroughTests(OptionsTest):
-    EXTRA = ["--ignore-config", "-S", "res:1080", "--output-na-placeholder", "NA", "--no-exec",
-             "--user-agent", "UA", "--download-sections", "*0-5", "--no-update", "--no-write-playlist-metafiles"]
+    EXTRA = ["--socket-timeout", "20", "-S", "res:1080", "--retries", "3", "--user-agent", "UA",
+             "--no-update", "-4", "--extractor-args", "youtube:player_client=web"]
 
     def test_cookies_and_extra_args_reach_every_call_for_the_video(self):
         url = "https://example.com/v/clip"
@@ -144,7 +150,9 @@ class CookiesAndPassThroughTests(OptionsTest):
             tail = call[-2 - len(self.EXTRA) - 2:-2]
             # cookies, then the user's own args in order, right before "--"
             self.assertEqual(tail[0], "--cookies", call)
-            self.assertEqual(os.path.realpath(tail[1]), os.path.realpath(self.cookies), call)
+            # the user's file is copied into a private jar and only the jar is passed (4.5.1)
+            self.assertNotEqual(os.path.realpath(tail[1]), os.path.realpath(self.cookies), call)
+            self.assertEqual(Path(tail[1]).resolve().parent.parent, (self.home / ".cache" / "yt-watch").resolve(), call)
             self.assertTrue(os.path.isabs(tail[1]), call)  # yt-dlp runs from the cache folder
             self.assertEqual(tail[2:], self.EXTRA, call)
             self.assertEqual(call[0], "--no-playlist", call)
@@ -152,7 +160,8 @@ class CookiesAndPassThroughTests(OptionsTest):
         for call in self.calls():
             if "--" not in call:
                 self.assertNotIn("--cookies", call)
-        # the cookie file is passed by path only: never copied into the output or printed
+        # the cookies never reach the output folder or the log; the jar is gone after the run
+        self.assertEqual(self.jar_dirs(), [])
         self.assertNotIn(SYNTH_VALUE, r.log)
         for p in (self.root / "out").rglob("*"):
             if p.is_file():
@@ -270,7 +279,62 @@ class CookiesAndPassThroughTests(OptionsTest):
         self.assertNotIn(SYNTH_VALUE, meta)
         data = json.loads(meta)
         self.assertEqual(data["title"], "t")
-        self.assertEqual(data["formats"][0]["http_headers"], {"Accept": "*/*"})
+        self.assertNotIn("http_headers", meta)   # headers can hold other secrets: dropped at any depth
+
+    def test_header_values_from_add_headers_never_reach_the_output_or_the_log(self):
+        secret = "secretvalue"
+        hdr = {"X-Token": secret, "Accept": "*/*"}
+        dump = {"title": "t", "http_headers": hdr,
+                "formats": [{"format_id": "18", "http_headers": hdr, "nested": {"deep": [{"http_headers": hdr}]}}],
+                "requested_downloads": [{"http_headers": hdr}],
+                "comments": [{"id": "c1", "parent": "root", "text": "hi", "like_count": 1, "author": "a",
+                              "http_headers": hdr}]}
+        r = self.run_script("https://example.com/v/clip", "--no-whisper", "--out", self.root / "out",
+                            "--yt-dlp-arg", "--add-headers", "--yt-dlp-arg", f"X-Token:{secret}",
+                            "--comments", FAKE_DUMP=json.dumps(dump))
+        self.assertEqual(r.returncode, 0, r.log[-1500:])
+        self.assertNotIn(secret, r.log)
+        self.assertEqual(json.loads((self.root / "out" / "meta.json").read_text())["title"], "t")
+        for base in (self.root / "out", self.home):
+            for p in base.rglob("*"):
+                if p.is_file() and not p.is_symlink():
+                    self.assertNotIn(secret.encode(), p.read_bytes(), p)
+
+    def test_the_users_cookies_file_is_copied_into_a_private_jar_and_never_changed(self):
+        before = self.cookies.read_bytes()
+        modes, snap = self.root / "modes", self.root / "snap"
+        r = self.run_script("https://example.com/v/clip", "--no-whisper", "--out", self.root / "out",
+                            "--cookies", self.cookies, FAKE_JAR_MODES=str(modes), FAKE_JAR_SNAPSHOT=str(snap),
+                            FAKE_REWRITE_COOKIES="1")
+        self.assertEqual(r.returncode, 0, r.log[-1500:])
+        calls = self.url_calls()
+        self.assertGreaterEqual(len(calls), 4, calls)
+        self.assertEqual(self.cookies.read_bytes(), before, "yt-dlp rewrote the user's own cookies file")
+        self.assertEqual(snap.read_bytes(), before, "the jar is not a copy of the user's file")
+        self.assertEqual(modes.read_text().splitlines(), ["600 700"] * len(calls))
+        self.assertEqual(self.jar_dirs(), [], "the temporary jar must be deleted")
+        self.assertFalse([c for c in calls if "--cookies-from-browser" in c])
+
+    def test_the_jar_of_a_cookies_file_is_deleted_when_a_later_stage_fails(self):
+        r = self.run_script("https://example.com/v/clip", "--out", self.root / "out", "--no-whisper",
+                            "--cookies", self.cookies,
+                            YOUTUBE_WATCH_PYTHON=self.failing_python("extract-frames-from-plan.py"))
+        self.assertNotEqual(r.returncode, 0, r.log[-800:])
+        self.assertEqual(self.jar_dirs(), [])
+
+    def test_a_jar_over_a_day_old_is_removed_even_when_its_pid_is_alive(self):
+        cache = self.home / ".cache" / "yt-watch"
+        old, young = cache / ".cookies.old001", cache / ".cookies.new001"
+        for d in (old, young):
+            d.mkdir(parents=True)
+            (d / "cookies.txt").write_text("# Netscape HTTP Cookie File\n")
+            (d / "pid").write_text(str(os.getpid()) + "\n")   # a live process (pid reuse)
+        two_days_ago = time.time() - 2 * 86400
+        os.utime(old, (two_days_ago, two_days_ago))
+        r = self.run_script("https://example.com/v/clip", "--out", self.root / "out", "--no-whisper")
+        self.assertEqual(r.returncode, 0, r.log[-1500:])
+        self.assertFalse(old.exists(), "a jar over a day old must go whatever its pid says")
+        self.assertTrue(young.exists())
 
     def test_a_failed_metadata_fetch_leaves_no_meta_json_and_no_traceback(self):
         r = self.run_script("https://example.com/v/clip", "--no-whisper", "--out", self.root / "out",
@@ -302,46 +366,111 @@ class AudioFallbackTests(OptionsTest):
         self.assertTrue(r.results.get("TRANSCRIPT_TIER", "").startswith("faster-whisper"), r.log[-1500:])
 
 
-class DenylistTests(OptionsTest):
+class AllowlistTests(OptionsTest):
+    """--yt-dlp-arg accepts only the options below, by exact name (4.5.1): every other yt-dlp option can
+    print or copy values the skill keeps out of its files, write outside the output folder, or run things."""
+
+    # option -> takes a value (checked against yt-dlp 2026.11.23's own parser)
+    ALLOWED = [
+        ("--extractor-args", "youtube:player_client=web"), ("--remote-components", "ejs:github"),
+        ("-S", "res:1080"), ("--format-sort", "res:720"), ("--format-sort-force",), ("--S-force",),
+        ("--socket-timeout", "5"), ("-R", "3"), ("--retries", "3"), ("--fragment-retries", "3"),
+        ("--extractor-retries", "3"), ("--retry-sleep", "exp=1:20"), ("--sleep-requests", "1"),
+        ("--sleep-interval", "1"), ("--max-sleep-interval", "5"), ("--limit-rate", "1M"), ("-r", "1M"),
+        ("--throttled-rate", "100K"), ("--proxy", "http://127.0.0.1:9"), ("--geo-verification-proxy", "http://127.0.0.1:9"),
+        ("--xff", "default"), ("--source-address", "127.0.0.1"), ("-4",), ("--force-ipv4",), ("-6",),
+        ("--force-ipv6",), ("--impersonate", "chrome"), ("--user-agent", "UA"), ("--referer", "https://example.com/"),
+        ("--add-headers", "X-A:b"), ("--no-check-certificates",), ("--legacy-server-connect",),
+        ("--concurrent-fragments", "4"), ("-N", "4"), ("--http-chunk-size", "10M"), ("--no-update",),
+    ]
     REFUSED = [
-        "--exec", "--exec=touch x", "--exec-before-download", "--exe",
-        "--config-location", "--config-locations", "--config-locations=x", "--config-loc",
-        "-o", "-ofile", "--output", "--output=x", "--outp",
-        "-P", "-P/tmp", "--paths", "--paths=x",
-        "--plugin-dirs", "--plugin-dirs=x", "--plugin",
-        "--batch-file", "--batch-file=x", "-a", "-aurls.txt",
-        "--load-info-json", "--load-info", "--load-info-json=x",
-        "--", "-xo",
-        # run programs or change what yt-dlp runs
-        "--alias", "--alias=x", "--ali",
-        "--use-postprocessor", "--use-postprocessor=Exec:exec_cmd=x", "--use-post",
-        "--netrc-cmd", "--netrc", "--netrc-location", "--netrc-loc", "-n",
-        "--downloader", "--downloader=aria2c", "--external-downloader", "--downloader-args",
-        "--external-downloader-args", "--external-down",
-        "--ffmpeg-location", "--ffmpeg-location=/tmp/x", "--ffmpeg",
-        "--postprocessor-args", "--postprocessor-args=x", "--ppa", "--ppa=x",
-        "--update", "--update-to", "--update-to=nightly", "-U", "-Ux",
-        # print or write cookie values, or write files outside the output folder
-        "--print-traffic", "--print-traf",
-        "--write-info-json", "--write-playlist-metafiles", "--write-info",
-        "--dump-pages", "--write-pages", "--load-pages", "--dump-pa",
-        "--dump-json", "--dump-single-json", "--print-json", "-j", "-J",
-        "--print", "--print=%(formats)j", "-O", "--print-to-file",
+        # copy or print values the skill keeps out of its files (cookies, headers, info)
+        "--parse-metadata", "--replace-in-metadata", "--metadata-from-title", "--progress-template",
+        "--print", "--print=%(formats)j", "-O", "--print-to-file", "--print-traffic", "-v", "--verbose",
+        "--dump-json", "-j", "-J", "--dump-single-json", "--dump-pages", "--write-pages",
+        # write outside the output folder, or change what the skill's own calls do
+        "--no-simulate", "--simulate", "-s", "--download-archive", "--force-write-archive", "--cache-dir",
+        "--enable-file-urls", "-o", "--output", "-P", "--paths", "--write-info-json", "--write-description",
+        "--write-comments", "--download-sections", "-f", "--format", "--ignore-config", "--no-exec",
+        # run programs, load other configs/plugins/links
+        "--exec", "--exec=touch x", "--exec-before-download", "--alias", "--use-postprocessor",
+        "--external-downloader", "--downloader", "--ffmpeg-location", "--postprocessor-args",
+        "--config-location", "--config-locations", "--plugin-dirs", "--batch-file", "-a", "--load-info-json",
+        "--update", "-U", "--update-to", "--netrc", "-n", "--netrc-cmd", "--js-runtimes",
         # cookies only through the skill's own flags
         "--cookies", "--cookies=x", "--cookies-from-browser", "--cookies-from-browser=chrome", "--cookies-f",
-        # point yt-dlp at another JavaScript runtime binary (the script picks deno or node itself)
-        "--js-runtimes", "--js-runtimes=deno:/tmp/x", "--js-run",
+        # abbreviations, short clusters and attached values: exact option names only
+        "--extractor-arg", "--extractor", "--remote-comp", "--format-sor", "--no-upd", "--retrie", "--proxy-",
+        "-xo", "-Sres:1080", "-S=res", "-4x", "-R3", "--S-forc",
+        # not an option name
+        "--", "--=x", "https://other.example/v", "res:1080", "", "--proxy x", "--no-update=1", "--force-ipv4=1",
+        "--S-force=1",
     ]
 
-    def test_each_denied_option_is_refused_before_yt_dlp_runs(self):
+    def flat(self, form):
+        out = []
+        for item in self.ALLOWED:
+            if form == "equals" and len(item) == 2 and item[0].startswith("--"):
+                out.append(f"{item[0]}={item[1]}")
+            else:
+                out.extend(item)
+        return out
+
+    def run_with(self, args):
+        argv = []
+        for a in args:
+            argv += ["--yt-dlp-arg", a]
+        return self.run_script("https://example.com/v/clip", "--no-whisper", "--out", self.root / "out", *argv)
+
+    def test_every_allowed_option_is_accepted_and_passed_in_order(self):
+        for form in ("space", "equals"):
+            with self.subTest(form=form):
+                self.log.unlink(missing_ok=True)
+                args = self.flat(form)
+                r = self.run_with(args)
+                self.assertEqual(r.returncode, 0, r.log[-1500:])
+                calls = self.url_calls()
+                self.assertGreaterEqual(len(calls), 4, calls)
+                for call in calls:
+                    self.assertEqual(call[-2 - len(args):-2], args, call)
+
+    def test_a_value_that_starts_with_a_single_dash_is_a_value(self):
+        # -S "-res" sorts by lowest resolution; the value is not an option name
+        r = self.run_with(["-S", "-res", "--retries", "-1"])
+        self.assertEqual(r.returncode, 0, r.log[-1500:])
+
+    def test_each_other_option_is_refused_before_yt_dlp_runs(self):
         for bad in self.REFUSED:
             with self.subTest(arg=bad):
                 self.log.unlink(missing_ok=True)
-                r = self.run_script("https://example.com/v/clip", "--no-whisper", "--out", self.root / "out",
-                                    "--yt-dlp-arg", "-S", "--yt-dlp-arg", bad)
+                r = self.run_with([bad])
                 self.assertNotEqual(r.returncode, 0, r.log[-800:])
                 self.assertIn("--yt-dlp-arg", r.stderr)
                 self.assertIn("not allowed", r.stderr)
+                self.assertEqual(self.calls(), [])
+
+    def test_the_message_says_how_to_get_an_option_added(self):
+        for bad in ("--parse-metadata", "--exec", "-f", "--extractor-arg", "-xo"):
+            with self.subTest(arg=bad):
+                self.assertIn("ask for the option to be added", self.run_with([bad]).stderr.lower())
+
+    def test_the_message_names_the_option(self):
+        r = self.run_with(["--parse-metadata"])
+        self.assertIn("'--parse-metadata'", r.stderr)
+
+    def test_an_option_that_needs_a_value_cannot_be_left_without_one(self):
+        for args in (["-S"], ["--retries"], ["--no-update", "--proxy"]):
+            with self.subTest(args=args):
+                r = self.run_with(args)
+                self.assertNotEqual(r.returncode, 0, r.log[-800:])
+                self.assertIn("not allowed", r.stderr)
+                self.assertEqual(self.calls(), [])
+
+    def test_a_value_cannot_be_another_long_option(self):
+        for args in (["-S", "--exec"], ["--user-agent", "--"], ["--proxy", "--cookies"]):
+            with self.subTest(args=args):
+                r = self.run_with(args)
+                self.assertNotEqual(r.returncode, 0, r.log[-800:])
                 self.assertEqual(self.calls(), [])
 
     def test_a_missing_value_is_refused(self):

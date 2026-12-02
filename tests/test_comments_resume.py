@@ -173,6 +173,25 @@ class RunStateTests(unittest.TestCase):
                 self.assertEqual((c.returncode, c.stdout.strip()), (0, "640x360"), (py, c.stderr))
                 self.assertEqual(subprocess.run(args[:-1] + ["vocab=Claude"]).returncode, 1, py)
 
+    def test_an_empty_frame_index_is_not_intact(self):
+        # "every listed frame exists" is true of an empty list: a run with no frames must never be reused
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            (d / "transcript.txt").write_text("00:00  hi\n")
+            (d / "transcript.source").write_text("youtube-api\n")
+            (d / "plan.json").write_text("{}")
+            (d / "frames").mkdir()
+            (d / "frame_index.txt").write_text("")
+            self.assertEqual(subprocess.run([sys.executable, str(SCRIPTS / "run-state.py"), "write", tmp,
+                                             "id=x"], capture_output=True).returncode, 0)
+            c = subprocess.run([sys.executable, str(SCRIPTS / "run-state.py"), "check", tmp, "id=x"],
+                               capture_output=True, text=True)
+            self.assertEqual(c.returncode, 1, c.stdout)
+            (d / "frames" / "frame_0001.jpg").write_bytes(b"x")
+            (d / "frame_index.txt").write_text("frame_0001.jpg\t00:00\tnormal")
+            self.assertEqual(subprocess.run([sys.executable, str(SCRIPTS / "run-state.py"), "check", tmp, "id=x"],
+                                            capture_output=True).returncode, 0)
+
 
 FAKE_YTDLP = r'''#!/usr/bin/env python3
 import json, os, shutil, sys
@@ -188,7 +207,7 @@ if "--dump-single-json" in args and "--write-comments" in args:
         print("ERROR: comments are turned off", file=sys.stderr); sys.exit(1)
     print(os.environ["FAKE_COMMENTS"]); sys.exit(0)
 if "--dump-single-json" in args:
-    print('{"title": "fake"}'); sys.exit(0)
+    print(os.environ.get("FAKE_DUMP", '{"title": "fake"}')); sys.exit(0)
 out = args[args.index("-o") + 1] if "-o" in args else None
 if "--write-subs" in args:
     sys.exit(0)
@@ -371,7 +390,7 @@ class PipelineCommentsResumeTests(PipelineTest):
     def test_run_json_holds_no_cookie_path_or_raw_yt_dlp_arg(self):
         cookies = self.root / "cookies.txt"
         cookies.write_text("# Netscape HTTP Cookie File\n")
-        r = self.watch("--cookies", cookies, "--yt-dlp-arg", "--username", "--yt-dlp-arg", "hunter2user")
+        r = self.watch("--cookies", cookies, "--yt-dlp-arg", "--user-agent", "--yt-dlp-arg", "hunter2user")
         self.assertEqual(r.returncode, 0, r.log[-1500:])
         text = (Path(r.results["OUT_DIR"]) / "run.json").read_text()
         self.assertNotIn("cookies.txt", text)
@@ -379,6 +398,47 @@ class PipelineCommentsResumeTests(PipelineTest):
         # a different --yt-dlp-arg is a different run
         r = self.watch("--cookies", cookies, "--yt-dlp-arg", "-S", "--yt-dlp-arg", "res:360")
         self.assertEqual(self.whisper_runs(), 2)
+
+    def test_a_run_with_no_frames_is_not_recorded_and_the_next_run_redoes_it(self):
+        extractor = self.skill / "scripts" / "extract-frames-from-plan.py"
+        extractor.write_text("import sys\nfrom pathlib import Path\n"
+                             "out = Path(sys.argv[sys.argv.index('--out-dir') + 1])\n"
+                             "(out.parent / 'frame_index.txt').write_text('')\nprint(0)\n")
+        first = self.watch()
+        self.assertEqual(first.results.get("FRAME_COUNT"), "0", first.log[-1500:])
+        out = Path(first.results["OUT_DIR"])
+        self.assertFalse((out / "run.json").exists(), "a run with no frames must not be recorded as complete")
+        shutil.copy(SCRIPTS / "extract-frames-from-plan.py", extractor)
+        second = self.watch()
+        self.assertEqual(second.returncode, 0, second.log[-1500:])
+        self.assertNotIn("reusing", second.stdout)
+        self.assertEqual(self.whisper_runs(), 2)
+        self.assertGreater(int(second.results["FRAME_COUNT"]), 0)
+        self.assertTrue((out / "run.json").exists())
+
+    def test_live_streams_and_unknown_lengths_are_not_recorded(self):
+        for label, env in (("is_live", {"FAKE_DUMP": json.dumps({"title": "x", "is_live": True})}),
+                           ("was_live", {"FAKE_DUMP": json.dumps({"title": "x", "was_live": True})}),
+                           ("no length", {"FAKE_DURATION": "NA"})):
+            with self.subTest(label):
+                shutil.rmtree(self.home / ".cache", ignore_errors=True)
+                r = self.watch(**env)
+                self.assertEqual(r.returncode, 0, r.log[-1500:])
+                self.assertFalse((Path(r.results["OUT_DIR"]) / "run.json").exists(), label)
+        shutil.rmtree(self.home / ".cache", ignore_errors=True)
+        r = self.watch(FAKE_DUMP=json.dumps({"title": "x", "is_live": False, "was_live": False}))
+        self.assertTrue((Path(r.results["OUT_DIR"]) / "run.json").exists(), "a finished video is recorded")
+
+    def test_no_cleanup_is_part_of_the_run_settings(self):
+        first = self.watch()
+        out = Path(first.results["OUT_DIR"])
+        self.assertEqual(json.loads((out / "run.json").read_text())["settings"]["keep_heavy"], "0")
+        self.assertFalse(list(out.glob("video.*")))
+        second = self.watch("--no-cleanup")
+        self.assertEqual(second.returncode, 0, second.log[-1500:])
+        self.assertNotIn("from the previous run", second.stdout)
+        self.assertEqual(self.whisper_runs(), 2)
+        self.assertTrue(list(out.glob("video.*")), "--no-cleanup kept no video")
 
     def test_an_interrupted_rerun_leaves_no_run_json_to_trust(self):
         self.assertEqual(self.watch().returncode, 0)

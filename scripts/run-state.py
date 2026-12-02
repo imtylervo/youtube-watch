@@ -4,7 +4,7 @@
   run-state.py check <workdir> [--local FILE] KEY=VALUE...
       exit 0 when the previous run had exactly these settings (and, with --local, the same file:
       path, size and modification time) and its transcript, plan and every frame are still there;
-      prints the resolution it recorded. Exit 1 otherwise. A transcript that failed
+      prints the resolution it recorded (a run with no frames is never reused). Exit 1 otherwise. A transcript that failed
       (whisper-failed) or is missing (none) is never reused: a rerun should try again.
   run-state.py write <workdir> --resolution WxH [--local FILE] KEY=VALUE...
       records the settings (written to a temporary file, then renamed).
@@ -48,6 +48,8 @@ def intact(work: Path, settings: dict[str, str]) -> bool:
     if settings.get("ocr") == "1" and not (work / "ocr.tsv").is_file():
         return False
     names = [l.split("\t")[0] for l in index.splitlines() if l.strip()]
+    if not names:   # "every listed frame exists" is true of an empty list: a run without frames is never reused
+        return False
     return all(re.fullmatch(r"frame_\d+\.jpg", n) and (work / "frames" / n).is_file() for n in names)
 
 
