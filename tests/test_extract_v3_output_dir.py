@@ -18,12 +18,16 @@ class OutputDirTests(unittest.TestCase):
             fake.chmod(0o755)
             source = (REPO / 'scripts/extract-v3.sh').read_text()
             start = source.index('video_meta() {')
-            end = source.index('mkdir -p "$OUT/frames"', start)
+            # up to and including the line that picks the default folder
+            end = source.index('\n', source.index('[[ -z "$OUT" ]] && OUT=', start)) + 1
             script = 'set -uo pipefail\nOUT=""\nLOCAL_FILE=""\nmaybe_enable_proxy() { :; }\n' + source[start:end] + 'echo "$OUT"\n'
             env = dict(os.environ, PATH=f'{root}:{os.environ["PATH"]}', URL=url, HOME=str(root))
             result = subprocess.run(['bash', '-c', script], env=env, text=True, capture_output=True, timeout=10)
             self.assertEqual(result.returncode, 0, result.stderr)
-            return Path(result.stdout.strip()).name
+            out = os.path.normpath(result.stdout.strip())
+            # whatever the id, the folder is a direct child of the cache root
+            self.assertEqual(Path(out).parent, root / '.cache' / 'yt-watch')
+            return Path(out).name
 
     def test_reddit_video_folder_uses_its_id(self):
         self.assertEqual(self.out_dir_for('https://v.redd.it/t17eu5x2tlth1/HLSPlaylist.m3u8'), 'vreddit-t17eu5x2tlth1')
@@ -37,6 +41,17 @@ class OutputDirTests(unittest.TestCase):
         self.assertEqual(self.out_dir_for('https://www.youtube.com/watch?v=14Vm0CiyUVE', blocked), '14Vm0CiyUVE')
         self.assertEqual(self.out_dir_for('https://youtu.be/OINK1lURm4w?t=3', blocked), 'OINK1lURm4w')
         self.assertEqual(self.out_dir_for('https://www.youtube.com/shorts/EqPVudVkS2w', blocked), 'EqPVudVkS2w')
+
+    def test_an_id_with_path_parts_stays_in_the_cache(self):
+        name = self.out_dir_for('https://example.com/v/clip.mp4', '#!/bin/sh\necho "../../../victim|NA|NA"\n')
+        self.assertNotIn('..', name)
+        self.assertRegex(name, r'^[A-Za-z0-9_-]{1,80}$')
+
+    def test_an_id_with_no_usable_characters_falls_back_to_a_hash_of_the_link(self):
+        a = self.out_dir_for('https://example.com/a', '#!/bin/sh\necho "...|NA|NA"\n')
+        b = self.out_dir_for('https://example.com/b', '#!/bin/sh\necho "...|NA|NA"\n')
+        self.assertRegex(a, r'[A-Za-z0-9]')
+        self.assertNotEqual(a, b)
 
 
 if __name__ == '__main__':

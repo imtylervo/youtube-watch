@@ -206,7 +206,8 @@ def main() -> int:
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     for stale in out_dir.glob("frame_*.jpg"):  # numbering changes between runs
-        stale.unlink()
+        if re.fullmatch(r"frame_\d+\.jpg", stale.name):  # only names this script writes
+            stale.unlink()
 
     duration = plan.get("duration_sec", 0)
     zones = plan.get("zones", [])

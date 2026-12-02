@@ -107,6 +107,8 @@ extract-v3.sh URL --quality max        # 1080p (code, dense slides)
 
 Other flags: `--ocr` (on-screen text, needs tesseract), `--prefer-whisper` (skip subtitles, transcribe the audio), `--whisper-model NAME` (`large-v3-turbo` default; `large-v3`, `small`, `base`), `--no-whisper`, `--out DIR`, `--no-cleanup`.
 
+`--out DIR` must be a new or empty folder, or one the script made before (it leaves a hidden `.yt-watch-run` file there); a folder with other files, or the folder the local video is in, is refused so cleanup can never delete your files.
+
 ### Override frame budget
 
 ```bash
@@ -147,8 +149,8 @@ Stage 4: yt-dlp video download at chosen quality (default client → embedded-pl
 
 Stage 5: make-overview.py → overview.jpg; optional ocr-frames.py;
          build-understanding.py → understanding.md (About + timeline; contents +
-         sections/ for long videos). Cleanup heavy media (video.mp4, audio.*,
-         whisper output) — keep just the digest-ready artifacts. Final workdir is
+         sections/ for long videos). Cleanup heavy media (video.mp4, audio.m4a,
+         audio.wav, whisper output, by exact name) — keep just the digest-ready artifacts. Final workdir is
          ~5-30MB instead of 1-3GB.
 ```
 

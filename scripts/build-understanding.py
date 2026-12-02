@@ -24,7 +24,6 @@ import argparse
 import bisect
 import json
 import re
-import shutil
 import sys
 from pathlib import Path
 
@@ -254,6 +253,19 @@ def build(workdir: Path, header: str, meta: dict | None) -> tuple[str, dict[str,
     return "\n".join(out), sections
 
 
+def clear_sections(folder: Path) -> None:
+    """Remove a previous run's parts: only section_NN.md, then the folder if empty."""
+    if not folder.is_dir():
+        return
+    for p in folder.iterdir():
+        if re.fullmatch(r"section_\d+\.md", p.name):
+            p.unlink()
+    try:
+        folder.rmdir()
+    except OSError:
+        pass                                                 # someone else's files are in it: leave them
+
+
 def main() -> int:
     p = argparse.ArgumentParser()
     p.add_argument("workdir")
@@ -263,9 +275,9 @@ def main() -> int:
     work = Path(args.workdir)
     header = read(Path(args.header)) if args.header else ""
     main_md, sections = build(work, header, load_meta(args.meta))
-    shutil.rmtree(work / "sections", ignore_errors=True)     # never leave a previous run's parts
+    clear_sections(work / "sections")                        # never leave a previous run's parts
     if sections:
-        (work / "sections").mkdir()
+        (work / "sections").mkdir(exist_ok=True)
         for name, text in sections.items():
             (work / "sections" / name).write_text(text, encoding="utf-8")
     sys.stdout.write(main_md)

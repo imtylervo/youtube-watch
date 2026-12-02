@@ -2,6 +2,18 @@
 
 Versions follow [semver](https://semver.org): major = breaking CLI or output change, minor = new feature, patch = fix. The current version is in `VERSION`; each release has a git tag `vX.Y.Z`.
 
+## 4.2.1 (2026-12-02)
+
+Safety fixes. Output paths are unchanged.
+
+- Fix: `--out` pointing at a folder of the user's own files deleted them. Cleanup removed every `video*.mp4` and `video*.m4a` there (a local `video-final.mp4` watched with `--out` set to its own folder was deleted, along with any `video_backup.mp4` beside it), and a local source named `video.mp4` was replaced by a link to itself, even with `--no-cleanup`. Now `--out` is refused when the folder already holds files and was not made by youtube-watch, and when the local video is inside it. Every output folder gets a hidden `.yt-watch-run` file; folders in `~/.cache/yt-watch` keep working without it. A folder made with `--out` by an earlier version has no such file, so a rerun into it is refused: use a new folder. A real `video.mp4` is never replaced by a link.
+- Fix: cleanup deletes exact names only: `video.mp4`, `video.m4a`, `audio.m4a`, `audio.wav`, `whisper-out.*`, and yt-dlp's leftover parts (`video.f*.mp4`, `video.f*.m4a`, `video.*.part`, `video.*.ytdl`, `audio.m4a.part`, `audio.m4a.ytdl`). Reruns no longer delete the whole `sheets/` and `sections/` folders or every `frame_*.jpg`; only `sheet_NN.jpg` + `index.txt`, `section_NN.md` and `frame_NNNN.jpg`.
+- Fix: a crafted link could make the output folder land outside the cache, where cleanup then deleted files. The video id from yt-dlp now keeps only `A-Z a-z 0-9 _ -` (at most 80 characters; an id with no letter or digit becomes `url-<checksum of the link>`), and the default folder must resolve inside `~/.cache/yt-watch`. YouTube ids are unchanged; ids from other sites that held other characters get `_` in their place.
+- Fix: a "link" starting with `-` reached yt-dlp as an option, so a crafted argument could make it run a command. Such arguments are now refused before yt-dlp runs, and every yt-dlp call puts `--` before the link.
+- Fix: yt-dlp read a `yt-dlp.conf` from the folder the script was started in, so a file there could add options (including commands to run). yt-dlp now runs from the skill's cache folder. Your global yt-dlp config (`~/.config/yt-dlp/config`, e.g. proxy settings) is still used.
+- Fix (Whisper slot limit from 4.2.0): the lock files sat in shared `/tmp` and were opened in a way another local user could abuse; `YTW_WHISPER_SLOTS=0` waited forever; with Homebrew's `flock` under macOS's bash 3.2 the run died. The locks now live in a folder only you can open (`$XDG_RUNTIME_DIR/yt-watch-whisper`, else `~/.cache/yt-watch/.locks`), slots are at least 1, the lock no longer uses syntax that bash 3.2 lacks (tested with a stand-in `flock`, not the real one), and after 30 minutes of waiting Whisper runs anyway with a warning.
+- A relative `--out` is turned into an absolute path at the start, which also gives such runs their `overview.jpg` again.
+
 ## 4.2.0 (2026-11-04)
 
 - At most 2 faster-whisper transcriptions run at once (`YTW_WHISPER_SLOTS`, default 2); others print "waiting for a free Whisper slot" and continue when one frees. Each large model holds about 2 GB of RAM: twelve parallel runs (several agents watching videos at once) used 16 GB of a 24 GB machine and the out-of-memory killer took down the whole user session. Uses `flock` (Linux); the Mac mlx-whisper path is unchanged.

@@ -14,7 +14,7 @@ Usage: make-sheets.py <workdir>     (reads frame_index.txt + frames/, writes she
 """
 from __future__ import annotations
 
-import shutil
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -24,6 +24,19 @@ PER_SHEET = COLS * ROWS
 CELL_W, CELL_H = 640, 360
 # Windows ffmpeg builds crash in fontconfig when drawtext names no font; point it at Arial.
 WIN_FONT = "fontfile='C\\:/Windows/Fonts/arial.ttf':" if sys.platform == "win32" else ""
+
+
+def clear_sheets(sheets: Path) -> None:
+    """Remove a previous run's sheets: only the names this script writes, then the folder if empty."""
+    if not sheets.is_dir():
+        return
+    for p in sheets.iterdir():
+        if p.name == "index.txt" or re.fullmatch(r"sheet_\d+\.jpg", p.name):
+            p.unlink()
+    try:
+        sheets.rmdir()
+    except OSError:
+        pass                                            # someone else's files are in it: leave them
 
 
 def chunks(rows: list[tuple[str, str]]) -> list[list[tuple[str, str]]]:
@@ -80,7 +93,7 @@ def main() -> int:
         return 64
     work = Path(sys.argv[1])
     sheets = work / "sheets"
-    shutil.rmtree(sheets, ignore_errors=True)           # never keep a previous run's sheets
+    clear_sheets(sheets)                                # never keep a previous run's sheets
     index = work / "frame_index.txt"
     if not index.exists():
         return 0
@@ -92,7 +105,7 @@ def main() -> int:
     if not rows:
         return 0
 
-    sheets.mkdir()
+    sheets.mkdir(exist_ok=True)
     labels, pillow, lines = True, False, []
     for n, group in enumerate(chunks(rows), 1):
         out = sheets / f"sheet_{n:02d}.jpg"
@@ -114,7 +127,7 @@ def main() -> int:
         last = group[-1][0].removeprefix("frame_").removesuffix(".jpg")
         lines.append(f"{out.name}\t{first}-{last}\t{' '.join(t for _, t in group)}")
     if not lines:
-        shutil.rmtree(sheets, ignore_errors=True)
+        clear_sheets(sheets)
         return 0
     (sheets / "index.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
     covered = sum(len(l.split("\t")[2].split()) for l in lines)

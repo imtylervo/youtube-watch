@@ -24,8 +24,9 @@
 #   --prefer-whisper               Skip subtitles, transcribe the audio with Whisper
 #   --whisper-model NAME           large-v3-turbo | large-v3 | small | base (default: large-v3-turbo)
 #   --ocr                          Read on-screen text from frames (needs tesseract)
-#   --out DIR                      Output directory (default $HOME/.cache/yt-watch/<id>)
-#   --no-cleanup                   Keep video.mp4 + audio.* + raw frames
+#   --out DIR                      Output directory (default $HOME/.cache/yt-watch/<id>). Refused when
+#                                  it already holds files and was not made by this script.
+#   --no-cleanup                   Keep video.mp4 + audio.* + raw whisper output
 #
 # Outputs in OUT_DIR (after cleanup):
 #   transcript.txt          — MM:SS / HH:MM:SS  text
@@ -60,27 +61,13 @@ maybe_enable_proxy() {
 }
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+CACHE_ROOT="$HOME/.cache/yt-watch"
 PYTHON="${YOUTUBE_WATCH_PYTHON:-python3}"
 if [[ -x "$SCRIPT_DIR/../.venv/bin/python" ]]; then
   PYTHON="$SCRIPT_DIR/../.venv/bin/python"
 elif [[ -z "${YOUTUBE_WATCH_PYTHON:-}" && -x "$HOME/.local/share/youtube-watch/.venv/bin/python" ]]; then
   # plugin installs: the plugin folder is replaced on update, so the venv lives outside it
   PYTHON="$HOME/.local/share/youtube-watch/.venv/bin/python"
-fi
-
-# YouTube changes often; a yt-dlp more than ~60 days old is the usual cause of HTTP 403.
-YTDLP_VER=$(command yt-dlp --version 2>/dev/null | head -1)
-YTDLP_AGE=$("$PYTHON" -c "import datetime,sys
-try: print((datetime.date.today()-datetime.date(*map(int,sys.argv[1].split('.')[:3]))).days)
-except Exception: print(0)" "$YTDLP_VER" 2>/dev/null || echo 0)
-if [[ "$YTDLP_AGE" =~ ^[0-9]+$ ]] && (( YTDLP_AGE > 60 )); then
-  echo "⚠ yt-dlp $YTDLP_VER is $YTDLP_AGE days old — if downloads fail with 403, update it first (brew upgrade yt-dlp, or pip install -U yt-dlp)" >&2
-fi
-
-# yt-dlp needs a JavaScript runtime for YouTube, else downloads 403 or formats go
-# missing. It enables only deno by default; use node when that is what is installed.
-if ! command -v deno >/dev/null 2>&1 && command -v node >/dev/null 2>&1; then
-  yt-dlp() { command yt-dlp --js-runtimes node "$@"; }
 fi
 
 # YouTube's default client can return media URLs that reject yt-dlp's
@@ -109,6 +96,7 @@ WHISPER_MODEL_SET=0
 PREFER_WHISPER=0
 WANT_OCR=0
 OUT=""
+OUT_GIVEN=0
 KEEP_HEAVY=0
 
 while [[ $# -gt 0 ]]; do
@@ -121,13 +109,40 @@ while [[ $# -gt 0 ]]; do
     --ocr)            WANT_OCR=1;         shift ;;
     --out)            OUT="$2";           shift 2 ;;
     --no-cleanup)     KEEP_HEAVY=1;       shift ;;
-    -h|--help)        sed -n '2,41p' "$0"; exit 0 ;;
+    -h|--help)        sed -n '2,42p' "$0"; exit 0 ;;
     *) [[ -z "$URL" ]] && URL="$1" && shift && continue;
        echo "unknown arg: $1" >&2; exit 1 ;;
   esac
 done
 
 [[ -z "$URL" ]] && { echo "usage: extract-v3.sh <youtube-url> [opts]" >&2; exit 1; }
+# Anything starting with "-" would reach yt-dlp as an option, not a link.
+if [[ "$URL" == -* ]]; then
+  echo "error: '$URL' is not a video link or file (for a file whose name starts with '-', write ./$URL)" >&2
+  exit 1
+fi
+[[ -n "$OUT" ]] && OUT_GIVEN=1
+mkdir -p "$CACHE_ROOT" || { echo "error: cannot create $CACHE_ROOT" >&2; exit 1; }
+
+# yt-dlp also reads a yt-dlp.conf from its working folder. Run it from the skill's own cache folder,
+# so a config file in whatever folder the caller stands in is never applied. The user's global
+# config (~/.config/yt-dlp/config, e.g. proxy settings) still is.
+YTDLP_JS=()
+# yt-dlp needs a JavaScript runtime for YouTube, else downloads 403 or formats go
+# missing. It enables only deno by default; use node when that is what is installed.
+if ! command -v deno >/dev/null 2>&1 && command -v node >/dev/null 2>&1; then
+  YTDLP_JS=(--js-runtimes node)
+fi
+yt-dlp() { (cd "$CACHE_ROOT" && command yt-dlp ${YTDLP_JS[@]+"${YTDLP_JS[@]}"} "$@"); }
+
+# YouTube changes often; a yt-dlp more than ~60 days old is the usual cause of HTTP 403.
+YTDLP_VER=$(yt-dlp --version 2>/dev/null | head -1)
+YTDLP_AGE=$("$PYTHON" -c "import datetime,sys
+try: print((datetime.date.today()-datetime.date(*map(int,sys.argv[1].split('.')[:3]))).days)
+except Exception: print(0)" "$YTDLP_VER" 2>/dev/null || echo 0)
+if [[ "$YTDLP_AGE" =~ ^[0-9]+$ ]] && (( YTDLP_AGE > 60 )); then
+  echo "⚠ yt-dlp $YTDLP_VER is $YTDLP_AGE days old — if downloads fail with 403, update it first (brew upgrade yt-dlp, or pip install -U yt-dlp)" >&2
+fi
 
 case "$QUALITY" in
   fast)      MAX_HEIGHT=360; [[ "$WHISPER_MODEL_SET" == "0" ]] && WHISPER_MODEL="base" ;;
@@ -143,7 +158,7 @@ LOCAL_FILE=""
 if [[ -f "$URL" ]]; then LOCAL_FILE="$(cd "$(dirname "$URL")" && pwd)/$(basename "$URL")"; fi
 
 # id + the video's own language (decides the real subtitle track; "NA" = unknown)
-video_meta() { yt-dlp --print "%(id)s|%(language)s|%(duration)s" --no-warnings "$URL" 2>/dev/null | head -1; }
+video_meta() { yt-dlp --print "%(id)s|%(language)s|%(duration)s" --no-warnings -- "$URL" 2>/dev/null | head -1; }
 if [[ -n "$LOCAL_FILE" ]]; then
   LOCAL_ID=$(printf '%s' "$(basename "${LOCAL_FILE%.*}")" | tr -c 'A-Za-z0-9_-' '_')
   LOCAL_DURATION=$(ffprobe -v error -show_entries format=duration -of csv=p=0 "$LOCAL_FILE" 2>/dev/null | cut -d. -f1)
@@ -168,15 +183,39 @@ if [[ "$VID_ID" == "video" && "$URL" =~ (v=|youtu\.be/|shorts/|live/|embed/)([A-
 # Reddit videos never share (and overwrite) one output folder.
 if [[ "$URL" =~ ^https?://v\.redd\.it/([A-Za-z0-9]+) ]]; then VID_ID="vreddit-${BASH_REMATCH[1]}"; fi
 [[ -z "$VIDEO_LANG" || "$VIDEO_LANG" == "None" ]] && VIDEO_LANG="NA"
+# The id names a folder: keep only safe characters (a crafted link could otherwise make the output
+# folder land outside the cache). No letter or digit left: use a checksum of the link instead.
+VID_ID=$(printf '%s' "$VID_ID" | tr -c 'A-Za-z0-9_-' '_'); VID_ID="${VID_ID:0:80}"
+[[ "$VID_ID" =~ [A-Za-z0-9] ]] || VID_ID="url-$(printf '%s' "$URL" | cksum | cut -d' ' -f1)"
 [[ -z "$OUT" ]] && OUT="$HOME/.cache/yt-watch/${VID_ID}"
-mkdir -p "$OUT/frames"
+
+# The output folder must be one this script made (it holds a .yt-watch-run marker), an empty or new
+# folder, or a folder inside the cache. Its cleanup and stale-file removals would otherwise delete
+# the user's own files.
+refuse() { echo "error: $*" >&2; exit 1; }
+if [[ -e "$OUT" && ! -d "$OUT" ]]; then refuse "--out $OUT is a file, not a folder"; fi
+if [[ -d "$OUT" ]]; then
+  CACHE_REAL=$(cd "$CACHE_ROOT" && pwd -P); OUT_REAL=$(cd "$OUT" && pwd -P)
+  IN_CACHE=0; case "$OUT_REAL" in "$CACHE_REAL"/?*) IN_CACHE=1 ;; esac
+  [[ "$OUT_GIVEN" == "0" && "$IN_CACHE" == "0" ]] && refuse "output folder $OUT is outside $CACHE_ROOT"
+  if [[ "$IN_CACHE" == "0" && ! -f "$OUT/.yt-watch-run" ]] && [[ -n "$(ls -A "$OUT" 2>&1 | grep -v '^\.DS_Store$')" ]]; then
+    refuse "refusing --out $OUT: it already holds files and was not made by youtube-watch (its cleanup could delete them). Pick a new or empty folder."
+  fi
+  if [[ -n "$LOCAL_FILE" ]]; then
+    [[ "$(dirname "$LOCAL_FILE")" -ef "$OUT" ]] && refuse "refusing output folder $OUT: the video itself is in it. Pick another --out folder."
+    [[ -e "$OUT/video.mp4" && ! -L "$OUT/video.mp4" ]] && refuse "refusing to replace $OUT/video.mp4 (a real file, not a link) with a link to $LOCAL_FILE. Move it away or pick another --out folder."
+  fi
+fi
+mkdir -p "$OUT/frames" || refuse "cannot create $OUT/frames"
+OUT="$(cd "$OUT" && pwd)"   # absolute: yt-dlp runs from another folder
+[[ -f "$OUT/.yt-watch-run" ]] || echo "Made by youtube-watch: files here are replaced on the next run." > "$OUT/.yt-watch-run"
 
 # The author's own title, description and chapters (best effort): names that automatic
 # captions get wrong are usually spelled right here.
 if [[ -n "$LOCAL_FILE" ]]; then
   "$PYTHON" -c "import json,sys; json.dump({'title': sys.argv[1]}, open(sys.argv[2], 'w'))" \
       "$(basename "$LOCAL_FILE")" "$OUT/meta.json"
-elif ! yt-dlp --dump-single-json --skip-download --no-playlist --no-warnings "$URL" > "$OUT/meta.json" 2>/dev/null; then
+elif ! yt-dlp --dump-single-json --skip-download --no-playlist --no-warnings -- "$URL" > "$OUT/meta.json" 2>/dev/null; then
   rm -f "$OUT/meta.json"
 fi
 
@@ -228,7 +267,7 @@ if [[ -z "$LOCAL_FILE" && -z "$TRANSCRIPT_TIER" && "$PREFER_WHISPER" == "0" ]]; 
   yt-dlp --skip-download --write-subs --write-auto-subs \
          --sub-langs "$SUB_LANGS" --sub-format "vtt/best" \
          --convert-subs vtt \
-         -o "$OUT/transcript.%(ext)s" --no-warnings "$URL" >&2 || true
+         -o "$OUT/transcript.%(ext)s" --no-warnings -- "$URL" >&2 || true
   TRANSCRIPT_VTT=$("$PYTHON" "$SCRIPT_DIR/pick-vtt.py" "$OUT" "$VIDEO_LANG" 2>/dev/null || true)
   if [[ -n "$TRANSCRIPT_VTT" ]]; then
     "$PYTHON" "$SCRIPT_DIR/vtt-to-txt.py" "$TRANSCRIPT_VTT" > "$TRANSCRIPT_TXT"
@@ -273,14 +312,14 @@ if [[ -z "$TRANSCRIPT_TIER" ]] && [[ "$WANT_WHISPER" == "1" ]]; then
     AUDIO_WAV="$OUT/audio.wav"
     AUDIO_FORMAT="139/140/bestaudio[ext=m4a]/bestaudio"
     if [[ ! -s "$AUDIO_M4A" ]]; then
-      yt-dlp -f "$AUDIO_FORMAT" -o "$AUDIO_M4A" --no-warnings "$URL" >&2 || true
+      yt-dlp -f "$AUDIO_FORMAT" -o "$AUDIO_M4A" --no-warnings -- "$URL" >&2 || true
     fi
     # Same 403 as the video download: retry with the embedded-player client.
     if [[ ! -s "$AUDIO_M4A" ]] && is_youtube_url "$URL"; then
       echo "⚠ audio download failed; retrying with the embedded-player client…" >&2
       rm -f "$AUDIO_M4A" "$AUDIO_M4A".part 2>/dev/null
       yt-dlp "${YTDLP_EMBEDDED_CLIENT_ARGS[@]}" -f "$AUDIO_FORMAT" \
-             -o "$AUDIO_M4A" --no-warnings "$URL" >&2 || true
+             -o "$AUDIO_M4A" --no-warnings -- "$URL" >&2 || true
     fi
     # Audio-only formats can all 403 (SABR) while the progressive 360p mp4 (format 18,
     # video + audio in one file) still downloads: take its audio track.
@@ -288,7 +327,7 @@ if [[ -z "$TRANSCRIPT_TIER" ]] && [[ "$WANT_WHISPER" == "1" ]]; then
       echo "⚠ audio-only download failed; trying the 360p stream that carries audio…" >&2
       rm -f "$AUDIO_M4A" "$AUDIO_M4A".part 2>/dev/null
       yt-dlp "${YTDLP_YOUTUBE_CLIENT_ARGS[@]}" -f "18" \
-             -o "$AUDIO_M4A" --no-warnings "$URL" >&2 || true
+             -o "$AUDIO_M4A" --no-warnings -- "$URL" >&2 || true
     fi
     if [[ ! -s "$AUDIO_M4A" ]]; then
       echo "⚠ could not download the audio — skipping Tier C" >&2
@@ -304,25 +343,35 @@ if [[ -z "$TRANSCRIPT_TIER" ]] && [[ "$WANT_WHISPER" == "1" ]]; then
         # Each faster-whisper large model holds ~2 GB of RAM. Twelve parallel runs (several agents
         # watching videos at once) used 16 GB of a 24 GB machine and the kernel OOM killer took
         # down the whole user session. Allow YTW_WHISPER_SLOTS runs at a time (default 2); others wait.
-        WHISPER_FD=""
+        # The lock files live in a folder only this user can open; fd 9 works on macOS's bash 3.2.
+        WHISPER_LOCKED=0
         if command -v flock >/dev/null 2>&1; then
-          slot_dir="${XDG_RUNTIME_DIR:-/tmp}/yt-watch-whisper"; mkdir -p "$slot_dir"
-          waited=0
-          while [[ -z "$WHISPER_FD" ]]; do
-            for i in $(seq 1 "${YTW_WHISPER_SLOTS:-2}"); do
-              exec {fd}>"$slot_dir/slot$i"
-              if flock -n "$fd"; then WHISPER_FD=$fd; break; fi
-              exec {fd}>&-
-            done
-            if [[ -z "$WHISPER_FD" ]]; then
-              [[ "$waited" == "0" ]] && echo "→ Tier C: waiting for a free Whisper slot (max ${YTW_WHISPER_SLOTS:-2} at once)…"
+          slots="${YTW_WHISPER_SLOTS:-2}"; [[ "$slots" =~ ^[0-9]+$ ]] || slots=2
+          slots=$((10#$slots)); (( slots >= 1 )) || slots=1
+          slot_dir="${XDG_RUNTIME_DIR:+$XDG_RUNTIME_DIR/yt-watch-whisper}"; slot_dir="${slot_dir:-$CACHE_ROOT/.locks}"
+          if mkdir -p "$slot_dir" 2>/dev/null && chmod 700 "$slot_dir" 2>/dev/null; then
+            WHISPER_WAIT_MAX=1800; wait_start=$SECONDS; waited=0
+            while [[ "$WHISPER_LOCKED" == "0" ]]; do
+              for (( i = 1; i <= slots; i++ )); do
+                exec 9>>"$slot_dir/slot$i" || continue
+                if flock -n 9; then WHISPER_LOCKED=1; break; fi
+                exec 9>&-
+              done
+              [[ "$WHISPER_LOCKED" == "1" ]] && break
+              if (( SECONDS - wait_start >= WHISPER_WAIT_MAX )); then
+                echo "⚠ no Whisper slot came free in $((WHISPER_WAIT_MAX / 60)) min — running anyway" >&2
+                break
+              fi
+              [[ "$waited" == "0" ]] && echo "→ Tier C: waiting for a free Whisper slot (max $slots at once)…"
               waited=1; sleep 3
-            fi
-          done
+            done
+          else
+            echo "⚠ cannot create $slot_dir — running Whisper without the slot limit" >&2
+          fi
         fi
         "$PYTHON" "$SCRIPT_DIR/faster-whisper-txt.py" "$AUDIO_WAV" --model "$WHISPER_MODEL" \
             ${FW_LANG[@]+"${FW_LANG[@]}"} --out "$OUT/whisper-out.fw.txt" 2>&1 | tail -3 >&2
-        [[ -n "$WHISPER_FD" ]] && exec {WHISPER_FD}>&-
+        [[ "$WHISPER_LOCKED" == "1" ]] && exec 9>&-
       fi
     fi
     FW_NAME="faster-whisper"; [[ "$USE_MLX" == "1" ]] && FW_NAME="mlx-whisper"
@@ -383,21 +432,25 @@ echo
 # ─── Stage 4: Download video + extract frames per plan ─────────────────────
 echo "→ Stage 4: downloading video at ${MAX_HEIGHT}p + extracting frames per plan…"
 VIDEO_FILE="$OUT/video.mp4"
-# Local file: link it in (cleanup removes only the link, never the user's file).
-[[ -n "${LOCAL_FILE:-}" ]] && ln -sf "$LOCAL_FILE" "$VIDEO_FILE"
+# Local file: link it in (cleanup removes only the link, never the user's file). Only a link from an
+# earlier run is replaced; a real video.mp4 is never overwritten (the checks at the start refuse it).
+if [[ -n "${LOCAL_FILE:-}" ]]; then
+  [[ -L "$VIDEO_FILE" ]] && rm -f "$VIDEO_FILE"
+  ln -s "$LOCAL_FILE" "$VIDEO_FILE" || { echo "error: cannot link $LOCAL_FILE as $VIDEO_FILE" >&2; exit 1; }
+fi
 if [[ ! -f "$VIDEO_FILE" ]]; then
   DOWNLOAD_STATUS=0
   DASH_FORMAT="bestvideo[height<=${MAX_HEIGHT}][ext=mp4]+bestaudio[ext=m4a]/best[height<=${MAX_HEIGHT}]/best"
   yt-dlp -f "$DASH_FORMAT" \
-         --merge-output-format mp4 -o "$OUT/video.%(ext)s" --no-warnings "$URL" >&2 || DOWNLOAD_STATUS=$?
+         --merge-output-format mp4 -o "$OUT/video.%(ext)s" --no-warnings -- "$URL" >&2 || DOWNLOAD_STATUS=$?
 
   # A failed DASH download can leave a video.f*.mp4 fragment that looks valid
   # to a broad glob. Remove those fragments before each retry/check.
   if [[ ! -s "$VIDEO_FILE" ]] && is_youtube_url "$URL"; then
     echo "⚠ YouTube media download failed; retrying with the embedded-player client (up to ${MAX_HEIGHT}p)…" >&2
-    rm -f "$OUT"/video.f*.mp4 "$OUT"/video*.part "$OUT"/video*.ytdl 2>/dev/null
+    rm -f "$OUT"/video.f*.mp4 "$OUT"/video.*.part "$OUT"/video.*.ytdl 2>/dev/null
     if yt-dlp "${YTDLP_EMBEDDED_CLIENT_ARGS[@]}" -f "$DASH_FORMAT" \
-             --merge-output-format mp4 -o "$OUT/video.%(ext)s" --no-warnings "$URL" >&2; then
+             --merge-output-format mp4 -o "$OUT/video.%(ext)s" --no-warnings -- "$URL" >&2; then
       DOWNLOAD_STATUS=0
     else
       DOWNLOAD_STATUS=$?
@@ -408,9 +461,9 @@ if [[ ! -f "$VIDEO_FILE" ]]; then
   # the shorter side ("res"), which keeps a 720x1280 vertical video at 720p.
   if [[ ! -s "$VIDEO_FILE" ]] && ! is_youtube_url "$URL"; then
     echo "⚠ no ${MAX_HEIGHT}p mp4 format; retrying with the best video+audio up to ${MAX_HEIGHT}p on the shorter side…" >&2
-    rm -f "$OUT"/video.f*.mp4 "$OUT"/video*.part "$OUT"/video*.ytdl 2>/dev/null
+    rm -f "$OUT"/video.f*.mp4 "$OUT"/video.*.part "$OUT"/video.*.ytdl 2>/dev/null
     if yt-dlp -f "bv*+ba/b" -S "res:${MAX_HEIGHT}" \
-             --merge-output-format mp4 -o "$OUT/video.%(ext)s" --no-warnings "$URL" >&2; then
+             --merge-output-format mp4 -o "$OUT/video.%(ext)s" --no-warnings -- "$URL" >&2; then
       DOWNLOAD_STATUS=0
     else
       DOWNLOAD_STATUS=$?
@@ -418,9 +471,9 @@ if [[ ! -f "$VIDEO_FILE" ]]; then
   fi
   if [[ ! -s "$VIDEO_FILE" ]] && is_youtube_url "$URL"; then
     echo "⚠ still failing; last resort: Android progressive stream (usually only 360p)…" >&2
-    rm -f "$OUT"/video.f*.mp4 "$OUT"/video*.part "$OUT"/video*.ytdl 2>/dev/null
+    rm -f "$OUT"/video.f*.mp4 "$OUT"/video.*.part "$OUT"/video.*.ytdl 2>/dev/null
     if yt-dlp "${YTDLP_YOUTUBE_CLIENT_ARGS[@]}" -f "best[height<=${MAX_HEIGHT}][ext=mp4]/best[height<=${MAX_HEIGHT}]/18" \
-             --merge-output-format mp4 -o "$OUT/video.%(ext)s" --no-warnings "$URL" >&2; then
+             --merge-output-format mp4 -o "$OUT/video.%(ext)s" --no-warnings -- "$URL" >&2; then
       DOWNLOAD_STATUS=0
     else
       DOWNLOAD_STATUS=$?
@@ -488,7 +541,10 @@ echo
 # ─── Cleanup heavy media ────────────────────────────────────────────────────
 if [[ "$KEEP_HEAVY" == "0" ]]; then
   echo "→ cleanup heavy media…"
-  rm -f "$OUT"/video*.mp4 "$OUT"/video*.m4a "$OUT"/audio.m4a "$OUT"/audio.wav "$OUT"/whisper-out.* 2>/dev/null
+  # Exact names this script writes (plus yt-dlp's format parts), never a broad video* pattern.
+  rm -f "$OUT/video.mp4" "$OUT/video.m4a" "$OUT"/video.f*.mp4 "$OUT"/video.f*.m4a "$OUT"/video.*.part \
+        "$OUT"/video.*.ytdl "$OUT/audio.m4a" "$OUT/audio.m4a.part" "$OUT/audio.m4a.ytdl" "$OUT/audio.wav" \
+        "$OUT"/whisper-out.* 2>/dev/null
 fi
 DISK_AFTER=$(du -sh "$OUT" 2>/dev/null | awk '{print $1}')
 TOTAL_TIME=$(date +%s)
