@@ -66,7 +66,14 @@ uv pip install --python ~/.claude/skills/youtube-watch/.venv/bin/python -r requi
 # Optional — on-screen text with --ocr (English + Vietnamese)
 brew install tesseract tesseract-lang
 
+# Recommended for YouTube — a JavaScript runtime for yt-dlp (its fallback clients find nothing without it)
+brew install deno
+# Recommended for other sites — browser impersonation (curl_cffi). Homebrew's yt-dlp already has it;
+# a pip-installed yt-dlp needs:
+pip install -U "yt-dlp[default,curl-cffi]"
 ```
+
+For URLs the script asks yt-dlp what it can use. When Deno (or Node) or curl_cffi is missing it prints one line with the install command, and when a bgutil PO-token provider plugin is installed it says so. It never installs anything.
 
 ## Usage
 
@@ -87,7 +94,7 @@ A link copied from a playlist (`watch?v=X&list=...`) watches video X only.
 
 Output in `~/.cache/yt-watch/<video-id>/` (a local file: its name plus a checksum of its full path, e.g. `talk-1a2b3c4d`; an id from another site that held other characters, or was longer than 80, also gets such a checksum):
 - `transcript.txt` — `MM:SS  text` timeline
-- `transcript.source` — which tier won (`youtube-api` / `yt-dlp-vtt` / `mlx-whisper-<model>` / `faster-whisper-<model>` / `none`, or `whisper-failed` when Whisper crashed)
+- `transcript.source` — which tier won (`youtube-api` / `yt-dlp-vtt` / `mlx-whisper-<model>` / `faster-whisper-<model>` / `none`, or `whisper-failed` when Whisper crashed). A Whisper transcript made with a vocabulary hint ends in `+vocab` (from `--vocab`) or `+auto-vocab`
 - `plan.json` — video classification + frame extraction zones
 - `frames/frame_NNNN.jpg` — smart-sampled frames
 - `frame_index.txt` — frame → timestamp + label (`normal` / `dense` / `scene`)
@@ -108,6 +115,34 @@ extract-v3.sh URL --quality max        # 1080p (code, dense slides)
 ```
 
 Other flags: `--ocr` (on-screen text, needs tesseract), `--prefer-whisper` (skip subtitles, transcribe the audio), `--whisper-model NAME` (`large-v3-turbo` default; `large-v3`, `small`, `base`), `--no-whisper`, `--out DIR`, `--no-cleanup`.
+
+### Logged-in sites (cookies)
+
+```bash
+extract-v3.sh URL --cookies ~/cookies.txt                 # a Netscape-format cookies.txt
+extract-v3.sh URL --cookies-from-browser firefox          # or chrome, safari, edge, brave, ... ; NAME:PROFILE
+```
+
+For Instagram, Facebook, members-only or private videos. The cookies go to every yt-dlp call for the video; the script passes the file by path and never copies or prints it (yt-dlp itself may write updated cookies back to that file). With `--cookies-from-browser` the browser is read once, by the first call: yt-dlp saves the cookies to a private temporary file (folder mode 700, file mode 600, in `~/.cache/yt-watch`) that the later calls read and that is deleted when the script ends, also after an error or a signal. If the browser cannot be read (wrong profile, no access) the log says so and the run goes on without cookies. Use one of the two flags, not both. Cookie values that yt-dlp puts into its video info are removed before `meta.json` is written. Notes: Chrome and other Chromium browsers can lock their cookie store while they run (close the browser, or export a cookies.txt); on macOS, reading a Chromium browser's cookies asks for your Keychain password; TikTok accepts cookies only together with the user agent of the browser they came from.
+
+### Extra yt-dlp options
+
+```bash
+extract-v3.sh URL --yt-dlp-arg --remote-components --yt-dlp-arg ejs:github
+extract-v3.sh URL --yt-dlp-arg -S --yt-dlp-arg res:1080
+```
+
+Each `--yt-dlp-arg` is one argument, added to every yt-dlp call for the video after the skill's own options, so it overrides the skill's defaults (formats, clients, retries); you are on your own with what it changes. Refused before yt-dlp runs, in every spelling yt-dlp accepts (`--opt=value`, abbreviations): `--exec*`, `--alias`, `--use-postprocessor`, `-n`/`--netrc`, `--netrc-cmd`, `--netrc-location`, `--downloader`, `--downloader-args`, `--external-downloader(-args)`, `--ffmpeg-location`, `--postprocessor-args`/`--ppa`, `-U`/`--update`, `--update-to` (run a program or change what yt-dlp runs); `--config-location(s)`, `--plugin-dirs`, `-a`/`--batch-file`, `--load-info-json`, `--load-pages` (load another config, plugins, links or saved pages); `-o`/`--output`, `-P`/`--paths`, `--print-traffic`, `--write-info-json`, `--write-playlist-metafiles`, `--dump-pages`, `--write-pages`, `-j`/`--dump-json`, `-J`/`--dump-single-json`, `--print-json`, `-O`/`--print`, `--print-to-file` (print or write cookie values, or write outside the output folder); `--cookies`, `--cookies-from-browser` (use the skill's own flags); `--js-runtimes` (the script picks Deno or Node itself); and a bare `--`. Short options must stand alone (`-f` and its value are two `--yt-dlp-arg`). The list is not a sandbox: a few options can still start a program or write outside the output folder (for example `--cache-dir`, `--download-archive`; `--remote-components` downloads JavaScript that yt-dlp runs in Deno), so pass only options you understand.
+
+### Vocabulary hint for Whisper
+
+```bash
+extract-v3.sh URL --prefer-whisper --vocab "Huỳnh Thúc Kháng, Godot, Đặng Thái Sơn"
+extract-v3.sh URL --vocab-file names.txt      # one term per line, or separated by commas
+extract-v3.sh URL --auto-vocab                # no list: use the video's title, channel and chapter titles
+```
+
+Names and product names Whisper should spell right. Only Whisper uses the hint (captions are taken as they are; add `--prefer-whisper` to transcribe the audio instead). Repeated words are dropped and the hint stops at 340 bytes (measured: 87 Whisper tokens for an English list, 135 Vietnamese, 157 Japanese, 194 Chinese; Whisper keeps at most 223). faster-whisper applies it to every 30 s window (`hotwords`); mlx-whisper only to the first 30 s (`initial_prompt`). On a 48 s Vietnamese test clip with 4 names (macOS `say`), faster-whisper spelled 1 of 4 right without the hint and 4 of 4 with it; mlx-whisper (`large-v3`) 2 of 4 without and 3 of 4 with (the name it missed is after 30 s). Any hint can push Whisper to write words over music: on a synthetic hum (no words), faster-whisper without a hint was judged music-only, but with a Vietnamese title-like hint it wrote an invented "subscribe to the channel" line that passed the speech checks. So use a hint on speech, and `--auto-vocab` is off by default; use it on speech videos with names in the title.
 
 A run that cannot give a correct result stops with an error naming the stage (exit 1): bad flags, or the frame plan / frame extraction failing. If Whisper crashes and there are no subtitles, the run still makes the frames and marks the transcript as failed (`transcript.source` = `whisper-failed`).
 
@@ -147,7 +182,7 @@ Stage 3: analyze-transcript.py
   — emit JSON plan: zones (dense / normal / sparse) + frame budget
 
 Stage 4: yt-dlp video download at chosen quality (default client → embedded-player
-         client → Android 360p if YouTube 403s; sites that serve only webm/mkv/... are
+         client, picture only → Android 360p if YouTube 403s; sites that serve only webm/mkv/... are
          used as they come; length unknown beforehand → measured and re-planned), then extract-frames-from-plan.py:
          planned timestamps + scene-change frames (hard cuts, and gradual
          changes once the new picture holds), denser when the picture keeps
@@ -177,6 +212,7 @@ youtube-watch/
     ├── transcript-quality.py             # are the subtitles (or Whisper's text) real speech?
     ├── mlx-whisper-txt.py                # Tier C on Apple Silicon (GPU)
     ├── faster-whisper-txt.py             # Tier C on CPU (Linux / VPS)
+    ├── vocab-hint.py                     # --vocab / --auto-vocab → the hint Whisper gets
     ├── analyze-transcript.py             # transcript → video classification + zone plan
     ├── extract-frames-from-plan.py       # plan + video → frames (scene changes, dedupe)
     ├── make-overview.py                  # overview.jpg: ~20 frames in one picture

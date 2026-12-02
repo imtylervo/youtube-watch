@@ -27,10 +27,22 @@
 #   --out DIR                      Output directory (default $HOME/.cache/yt-watch/<id>). Refused when
 #                                  it already holds files and was not made by this script.
 #   --no-cleanup                   Keep video.mp4 + audio.* + raw whisper output
+#   --cookies FILE                 Netscape cookies.txt for sites behind a login; passed to every yt-dlp
+#                                  call for the video, never copied or printed
+#   --cookies-from-browser NAME[:PROFILE]  Read the cookies from a browser (chrome, firefox, safari, ...),
+#                                  once per run, into a private temporary jar deleted at exit
+#   --yt-dlp-arg ARG               One extra yt-dlp argument (repeat for more), added after the skill's own
+#                                  options, so it overrides them. Options that run programs, load other
+#                                  configs/plugins/links, print or write cookies, or write outside the
+#                                  output folder are refused (list at YTDLP_DENIED_LONG)
+#   --vocab "Claude, Nguyễn"       Names/terms Whisper should spell right (repeatable)
+#   --vocab-file FILE              The same, from a text file
+#   --auto-vocab                   No --vocab: hint Whisper with the title, channel and chapter titles
+#   --no-auto-vocab                Turn --auto-vocab off again
 #
 # Outputs in OUT_DIR (after cleanup):
 #   transcript.txt          — MM:SS / HH:MM:SS  text
-#   transcript.source       — youtube-api | yt-dlp-vtt | whisper-<model> | none
+#   transcript.source       — youtube-api | yt-dlp-vtt | <mlx|faster>-whisper-<model>[+vocab|+auto-vocab] | none
 #   plan.json               — video classification + extraction zones
 #   frames/frame_NNNN.jpg   — extracted frames per plan
 #   overview.jpg            — ~20 frames spread over the video in one picture (+ overview.txt times)
@@ -83,14 +95,6 @@ py_inline() { "$PYTHON" -I -X utf8 -c "$@"; }
 # Is a package importable, user site included? Asked from the skill's own folder, never the caller's.
 has_module() { (cd "$SCRIPT_DIR" && "$PYTHON" -c "import $1") >/dev/null 2>&1; }
 
-# YouTube's default client can return media URLs that reject yt-dlp's
-# follow-up request with HTTP 403. Keep the normal client first so supported
-# videos retain their best quality, then use the Android progressive stream.
-YTDLP_YOUTUBE_CLIENT_ARGS=(--extractor-args "youtube:player_client=android")
-# The embedded-player client still serves full DASH (720p/1080p) when the default
-# client's media URLs 403, so try it before dropping to Android's 360p stream.
-YTDLP_EMBEDDED_CLIENT_ARGS=(--extractor-args "youtube:player_client=web_embedded")
-
 is_youtube_url() {
   case "$1" in
     http://youtube.com/*|https://youtube.com/*|http://www.youtube.com/*|https://www.youtube.com/*|http://m.youtube.com/*|https://m.youtube.com/*|http://youtu.be/*|https://youtu.be/*|http://youtube-nocookie.com/*|https://youtube-nocookie.com/*|http://www.youtube-nocookie.com/*|https://www.youtube-nocookie.com/*)
@@ -111,9 +115,23 @@ WANT_OCR=0
 OUT=""
 OUT_GIVEN=0
 KEEP_HEAVY=0
+COOKIES_FILE=""; COOKIES_FILE_SET=0
+COOKIES_BROWSER=""; COOKIES_BROWSER_SET=0
+YTDLP_USER_ARGS=()
+VOCAB_ARGS=()
+VOCAB_FILE=""; VOCAB_FILE_SET=0
+AUTO_VOCAB=0
 
+need_value() { [[ $# -ge 2 ]] || { echo "error: $1 needs a value" >&2; exit 1; }; }
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --cookies)        need_value "$@"; COOKIES_FILE="$2"; COOKIES_FILE_SET=1; shift 2 ;;
+    --cookies-from-browser) need_value "$@"; COOKIES_BROWSER="$2"; COOKIES_BROWSER_SET=1; shift 2 ;;
+    --yt-dlp-arg)     need_value "$@"; YTDLP_USER_ARGS+=("$2"); shift 2 ;;
+    --vocab)          need_value "$@"; VOCAB_ARGS+=(--vocab "$2"); shift 2 ;;
+    --vocab-file)     need_value "$@"; VOCAB_FILE="$2"; VOCAB_FILE_SET=1; shift 2 ;;
+    --auto-vocab)     AUTO_VOCAB=1;       shift ;;
+    --no-auto-vocab)  AUTO_VOCAB=0;       shift ;;
     --quality)        QUALITY="$2";       shift 2 ;;
     --max-frames)     MAX_FRAMES="$2";    shift 2 ;;
     --no-whisper)     WANT_WHISPER=0;     shift ;;
@@ -122,7 +140,7 @@ while [[ $# -gt 0 ]]; do
     --ocr)            WANT_OCR=1;         shift ;;
     --out)            OUT="$2";           shift 2 ;;
     --no-cleanup)     KEEP_HEAVY=1;       shift ;;
-    -h|--help)        sed -n '2,42p' "$0"; exit 0 ;;
+    -h|--help)        awk 'NR > 1 && !/^#/ { exit } NR > 1' "$0"; exit 0 ;;
     *) [[ -z "$URL" ]] && URL="$1" && shift && continue;
        echo "unknown arg: $1" >&2; exit 1 ;;
   esac
@@ -142,6 +160,85 @@ MAX_FRAMES=$((10#$MAX_FRAMES))
 # A path in quotes ("~/clip.mp4") reaches the script with the ~ unexpanded.
 [[ "$URL" == "~/"* ]] && URL="$HOME/${URL:2}"
 [[ -n "$OUT" ]] && OUT_GIVEN=1
+
+# A file the user names (cookies, vocabulary): must be a readable file; made absolute, because yt-dlp
+# runs from the cache folder. Prints the absolute path. Never reads or prints the file itself.
+user_file() {
+  local flag="$1" path="$2"
+  [[ "$path" == "~/"* ]] && path="$HOME/${path:2}"
+  if [[ -z "$path" || ! -f "$path" || ! -r "$path" ]]; then
+    echo "error: $flag '$2' is not a readable file" >&2
+    return 1
+  fi
+  printf '%s/%s\n' "$(cd "$(dirname "$path")" && pwd)" "$(basename "$path")"
+}
+# Cookies go to every yt-dlp call about the video, after the skill's own options.
+YTDLP_COOKIES=()
+if [[ "$COOKIES_FILE_SET" == "1" && "$COOKIES_BROWSER_SET" == "1" ]]; then
+  echo "error: use either --cookies or --cookies-from-browser, not both" >&2
+  exit 1
+fi
+if [[ "$COOKIES_FILE_SET" == "1" ]]; then
+  COOKIES_FILE=$(user_file --cookies "$COOKIES_FILE") || exit 1
+  YTDLP_COOKIES+=(--cookies "$COOKIES_FILE")
+fi
+if [[ "$COOKIES_BROWSER_SET" == "1" ]]; then
+  # BROWSER[+KEYRING][:PROFILE[::CONTAINER]], with a browser yt-dlp can read
+  BROWSER_RE='^(brave|chrome|chromium|edge|firefox|opera|safari|vivaldi|whale)(\+[A-Za-z0-9_]+)?(:.*)?$'
+  if ! [[ "$COOKIES_BROWSER" =~ $BROWSER_RE ]]; then
+    echo "error: --cookies-from-browser '$COOKIES_BROWSER' is not BROWSER[:PROFILE] (brave, chrome, chromium, edge, firefox, opera, safari, vivaldi, whale)" >&2
+    exit 1
+  fi
+fi
+# --yt-dlp-arg: refused, in every spelling yt-dlp accepts ("--opt=value", any abbreviation of a long
+# option such as --config-loc, and short options, which must stand alone: yt-dlp reads "-xo FILE" as
+# -x -o FILE and "-ofile" as -o file), are options that could
+#   run a program or change what yt-dlp runs: --exec*, --alias, --use-postprocessor, --netrc*,
+#     --downloader*, --external-downloader*, --ffmpeg-location, --postprocessor-args/--ppa, --update*
+#   load another config, plugins, links or saved pages: --config-location(s), --plugin-dirs,
+#     --batch-file, --load-info-json, --load-pages
+#   print or write cookie values, or write outside the output folder: -o/--output, -P/--paths,
+#     --print-traffic, --write-info-json, --write-playlist-metafiles, --dump-pages, --write-pages,
+#     -j/--dump-json, -J/--dump-single-json, --print-json, -O/--print, --print-to-file
+#   pass cookies past the skill's own --cookies / --cookies-from-browser.
+#   point yt-dlp at another JavaScript runtime binary: --js-runtimes (the script picks deno or node).
+YTDLP_DENIED_LONG="--exec --alias --use-postprocessor --netrc --netrc-cmd --netrc-location --downloader
+  --downloader-args --external-downloader --external-downloader-args --ffmpeg-location --postprocessor-args
+  --ppa --update --update-to --config-locations --plugin-dirs --batch-file --load-info-json --load-pages
+  --output --paths --print-traffic --write-info-json --write-playlist-metafiles --dump-pages --write-pages
+  --dump-json --dump-single-json --print-json --print --print-to-file --cookies --cookies-from-browser
+  --js-runtimes"
+YTDLP_DENIED_SHORT="oPaUnjJO"   # -o -P -a -U(--update) -n(--netrc) -j -J -O(--print)
+ytdlp_arg_allowed() {
+  local arg="$1" name denied
+  [[ "$arg" == "--" ]] && return 1
+  if [[ "$arg" == --* ]]; then
+    name="${arg%%=*}"
+    [[ "$name" == --exec* ]] && return 1
+    for denied in $YTDLP_DENIED_LONG; do
+      [[ "$denied" == "$name"* ]] && return 1
+    done
+  elif [[ "$arg" == -?* && ! "$arg" =~ ^-[0-9][0-9.]*$ ]]; then
+    [[ ${#arg} -eq 2 ]] || return 1
+    [[ "$YTDLP_DENIED_SHORT" == *"${arg:1:1}"* ]] && return 1
+  fi
+  return 0
+}
+for arg in ${YTDLP_USER_ARGS[@]+"${YTDLP_USER_ARGS[@]}"}; do
+  if ! ytdlp_arg_allowed "$arg"; then
+    echo "error: --yt-dlp-arg '$arg' is not allowed: it could run a program, load another config, plugins or links, print or write cookie values, or write outside the output folder (cookies: use --cookies or --cookies-from-browser). Short options must stand alone (pass -f and its value as two --yt-dlp-arg)." >&2
+    exit 1
+  fi
+done
+# The user's own vocabulary for Whisper: read now, so a bad file stops the run before any work.
+VOCAB_HINT=""
+if [[ "$VOCAB_FILE_SET" == "1" ]]; then
+  VOCAB_FILE=$(user_file --vocab-file "$VOCAB_FILE") || exit 1
+  VOCAB_ARGS+=(--vocab-file "$VOCAB_FILE")
+fi
+if [[ ${#VOCAB_ARGS[@]} -gt 0 ]]; then
+  VOCAB_HINT=$(run_py "$SCRIPT_DIR/vocab-hint.py" "${VOCAB_ARGS[@]}") || exit 1
+fi
 mkdir -p "$CACHE_ROOT" || { echo "error: cannot create $CACHE_ROOT" >&2; exit 1; }
 
 # yt-dlp also reads a yt-dlp.conf from its working folder. Run it from the skill's own cache folder,
@@ -154,7 +251,58 @@ if ! command -v deno >/dev/null 2>&1 && command -v node >/dev/null 2>&1; then
   YTDLP_JS=(--js-runtimes node)
 fi
 # --no-playlist: a watch?v=X&list=... link means video X, never the whole playlist.
-yt-dlp() { (cd "$CACHE_ROOT" && command yt-dlp --no-playlist ${YTDLP_JS[@]+"${YTDLP_JS[@]}"} "$@"); }
+# A call about the video ends in "-- URL": the cookies and the user's --yt-dlp-arg go right before
+# the "--", after the skill's own options (yt-dlp lets a later option win). Other calls (--version,
+# the preflight) get neither.
+# --cookies-from-browser: the first such call reads the browser and saves the jar to COOKIE_JAR (made
+# below); every later call reads only that file. A file, not a variable, records the first call, because
+# many calls run in a $(...) subshell; it also keeps that call's messages (yt-dlp's errors, never cookie
+# values), so a failed browser read can be reported even where the caller discards them.
+yt-dlp() {
+  local opts=() status read_log=""
+  while [[ $# -gt 0 && "$1" != "--" ]]; do opts+=("$1"); shift; done
+  if [[ $# -gt 0 ]]; then
+    if [[ -n "$COOKIE_JAR" && -e "$COOKIE_JAR_DIR/browser-read.log" ]]; then
+      opts+=(--cookies "$COOKIE_JAR")
+    elif [[ -n "$COOKIE_JAR" ]]; then
+      read_log="$COOKIE_JAR_DIR/browser-read.log"
+      : > "$read_log"
+      opts+=(--cookies-from-browser "$COOKIES_BROWSER" --cookies "$COOKIE_JAR")
+    fi
+    opts+=(${YTDLP_COOKIES[@]+"${YTDLP_COOKIES[@]}"} ${YTDLP_USER_ARGS[@]+"${YTDLP_USER_ARGS[@]}"})
+  fi
+  if [[ -n "$read_log" ]]; then
+    (cd "$CACHE_ROOT" && command yt-dlp --no-playlist ${YTDLP_JS[@]+"${YTDLP_JS[@]}"} ${opts[@]+"${opts[@]}"} "$@") \
+      2>"$read_log"
+    status=$?
+    cat "$read_log" >&2
+    return $status
+  fi
+  (cd "$CACHE_ROOT" && command yt-dlp --no-playlist ${YTDLP_JS[@]+"${YTDLP_JS[@]}"} ${opts[@]+"${opts[@]}"} "$@")
+}
+
+# Say once what this yt-dlp lacks, with the install command. curl_cffi and plugins are asked from
+# yt-dlp itself (a Homebrew yt-dlp carries its own Python packages); when its answer cannot be read,
+# nothing is said.
+ytdlp_preflight() {
+  local header libs dirs dir found=0
+  if is_youtube_url "$URL" && ! command -v deno >/dev/null 2>&1 && ! command -v node >/dev/null 2>&1; then
+    echo "⚠ no JavaScript runtime for yt-dlp: YouTube's fallback clients find no video and some formats may be missing. Install Deno: brew install deno (or see https://docs.deno.com/runtime/getting_started/installation/)" >&2
+  fi
+  header=$(yt-dlp -v --list-impersonate-targets 2>&1) || return 0
+  libs=$(printf '%s\n' "$header" | grep -m1 'Optional libraries:')
+  if [[ -n "$libs" && "$libs" != *curl_cffi* ]]; then
+    echo "⚠ yt-dlp has no curl_cffi (browser impersonation): some sites refuse downloads without it. Install: pip install -U \"yt-dlp[default,curl-cffi]\" with the Python that runs yt-dlp (Homebrew's yt-dlp includes it)" >&2
+  fi
+  # An optional PO-token provider plugin (bgutil-ytdlp-pot-provider) helps YouTube downloads; never installed here.
+  dirs=$(printf '%s\n' "$header" | sed -n 's/^.*Plugin directories: //p' | head -1)
+  case "$dirs" in ""|none*) return 0 ;; esac
+  while IFS= read -r dir; do
+    [[ -n "$dir" && -n "$(find "$dir" -maxdepth 3 -iname '*bgutil*' 2>/dev/null)" ]] && found=1
+  done < <(printf '%s\n' "$dirs" | awk -F', ' '{ for (i = 1; i <= NF; i++) print $i }')
+  [[ "$found" == "1" ]] && echo "→ PO-token provider: bgutil plugin found (yt-dlp uses it for YouTube)"
+  return 0
+}
 
 # YouTube changes often; a yt-dlp more than ~60 days old is the usual cause of HTTP 403.
 YTDLP_VER=$(yt-dlp --version 2>/dev/null | head -1)
@@ -173,10 +321,50 @@ case "$QUALITY" in
   *) echo "unknown --quality: $QUALITY" >&2; exit 1 ;;
 esac
 
+# >>> YouTube fallback clients: the one place to change when YouTube changes.
+# When the default client's download fails (often HTTP 403), these clients are tried in order.
+# Checked 2026-12-02 on three public videos with yt-dlp 2026.10.21 and 2026.11.23:
+#   web_embedded  video-only streams up to 1080p and no audio-only stream; needs yt-dlp's JavaScript
+#                 challenge solver (Deno), so it found nothing on 2026.10.21, whose solver had broken.
+#   android       only the 360p stream that carries audio (format 18), on both versions.
+#   tv, ios, android_vr, mweb, tv_simply, web_safari: nothing, a 403, or nothing better than format 18.
+# Entry: client|format|log line. Frames need only the picture, so a video fallback may have no sound.
+YT_VIDEO_FALLBACKS=(
+  "web_embedded|bestvideo[height<=${MAX_HEIGHT}][ext=mp4]/bestvideo[height<=${MAX_HEIGHT}]/best[height<=${MAX_HEIGHT}]|retrying with the embedded-player client (picture only, up to ${MAX_HEIGHT}p)"
+  "android|best[height<=${MAX_HEIGHT}][ext=mp4]/best[height<=${MAX_HEIGHT}]/18|still failing; last resort: Android progressive stream (usually only 360p)"
+)
+YT_AUDIO_FALLBACKS=(
+  "android|18|audio-only download failed; trying the 360p stream that carries audio"
+)
+# Runs the fallback "client|format|message" given as $1 with the remaining yt-dlp arguments.
+yt_fallback() {
+  local entry="$1" client format message
+  shift
+  client="${entry%%|*}"; format="${entry#*|}"; message="${format#*|}"; format="${format%%|*}"
+  echo "⚠ ${message}…" >&2
+  yt-dlp --extractor-args "youtube:player_client=$client" -f "$format" "$@"
+}
+# <<< YouTube fallback clients
+
 # A local video file (.mp4, .mov, ...): no captions to fetch and nothing to download;
 # the transcript comes from Whisper on its audio and the frames from the file itself.
 LOCAL_FILE=""
 if [[ -f "$URL" ]]; then LOCAL_FILE="$(cd "$(dirname "$URL")" && pwd)/$(basename "$URL")"; fi
+[[ -z "$LOCAL_FILE" ]] && ytdlp_preflight
+
+# The browser's cookies are read once into a private jar: a folder only this user can open (700), a
+# file mode 600, deleted when the script ends for any reason. It is never printed or copied elsewhere.
+COOKIE_JAR=""; COOKIE_JAR_DIR=""
+if [[ "$COOKIES_BROWSER_SET" == "1" && -z "$LOCAL_FILE" ]]; then
+  COOKIE_JAR_DIR=$(mktemp -d "$CACHE_ROOT/.cookies.XXXXXX") && chmod 700 "$COOKIE_JAR_DIR" \
+    || { echo "error: cannot create a private cookie folder in $CACHE_ROOT" >&2; exit 1; }
+  trap 'rm -rf "$COOKIE_JAR_DIR"' EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  COOKIE_JAR="$COOKIE_JAR_DIR/cookies.txt"
+  (umask 077 && printf '# Netscape HTTP Cookie File\n' > "$COOKIE_JAR") \
+    || { echo "error: cannot create $COOKIE_JAR" >&2; exit 1; }
+fi
 
 # id + the video's own language (decides the real subtitle track; "NA" = unknown)
 video_meta() { yt-dlp --print "%(id)s|%(language)s|%(duration)s" --no-warnings -- "$URL" 2>/dev/null | head -1; }
@@ -193,6 +381,13 @@ else
   META=$(video_meta)
   # Direct request blocked (YouTube bot-check)? Switch to the proxy and retry once.
   if [[ "$META" != *"|"*"|"* ]]; then maybe_enable_proxy; META=$(video_meta); fi
+  # The browser read happened in the first call above, whose messages are discarded: report its error
+  # (e.g. "ERROR: could not find firefox cookies database in ..."), not YouTube's "use --cookies" advice.
+  if [[ -n "${COOKIE_JAR:-}" ]]; then
+    COOKIE_ERROR=$(grep '^ERROR:' "$COOKIE_JAR_DIR/browser-read.log" 2>/dev/null \
+                   | grep -iE 'cookie|keyring|keychain|decrypt' | grep -v -e '--cookies' | head -1)
+    [[ -n "$COOKIE_ERROR" ]] && echo "⚠ could not read cookies from $COOKIES_BROWSER — going on without them: $COOKIE_ERROR" >&2
+  fi
 fi
 if [[ "$META" == *"|"*"|"* ]]; then
   VID_ID="${META%%|*}"; META_REST="${META#*|}"
@@ -247,11 +442,21 @@ rm -f "$OUT/audio.m4a" "$OUT/audio.m4a.part" "$OUT/audio.m4a.ytdl" "$OUT/audio.w
       "$OUT"/transcript.*.vtt
 
 # The author's own title, description and chapters (best effort): names that automatic
-# captions get wrong are usually spelled right here.
+# captions get wrong are usually spelled right here. yt-dlp copies the cookies a format's own site
+# needs into formats[].cookies; drop every "cookies"/"Cookie" key so no cookie value lands on disk.
+STRIP_COOKIES_PY="import json, sys
+def strip(o):
+    if isinstance(o, dict):
+        return {k: strip(v) for k, v in o.items() if k.lower() not in ('cookies', 'cookie')}
+    if isinstance(o, list):
+        return [strip(v) for v in o]
+    return o
+json.dump(strip(json.load(sys.stdin)), sys.stdout)"
 if [[ -n "$LOCAL_FILE" ]]; then
   py_inline "import json,sys; json.dump({'title': sys.argv[1]}, open(sys.argv[2], 'w', encoding='utf-8'))" \
       "$(basename "$LOCAL_FILE")" "$OUT/meta.json"
-elif ! yt-dlp --dump-single-json --skip-download --no-playlist --no-warnings -- "$URL" > "$OUT/meta.json" 2>/dev/null; then
+elif ! yt-dlp --dump-single-json --skip-download --no-playlist --no-warnings -- "$URL" 2>/dev/null \
+     | py_inline "$STRIP_COOKIES_PY" > "$OUT/meta.json" 2>/dev/null; then
   rm -f "$OUT/meta.json"
 fi
 
@@ -351,20 +556,26 @@ if [[ -z "$TRANSCRIPT_TIER" ]] && [[ "$WANT_WHISPER" == "1" ]]; then
     if [[ ! -s "$AUDIO_M4A" ]]; then
       yt-dlp -f "$AUDIO_FORMAT" -o "$AUDIO_M4A" --no-warnings -- "$URL" >&2 || true
     fi
-    # Same 403 as the video download: retry with the embedded-player client.
-    if [[ ! -s "$AUDIO_M4A" ]] && is_youtube_url "$URL"; then
-      echo "⚠ audio download failed; retrying with the embedded-player client…" >&2
-      rm -f "$AUDIO_M4A" "$AUDIO_M4A".part 2>/dev/null
-      yt-dlp "${YTDLP_EMBEDDED_CLIENT_ARGS[@]}" -f "$AUDIO_FORMAT" \
-             -o "$AUDIO_M4A" --no-warnings -- "$URL" >&2 || true
-    fi
     # Audio-only formats can all 403 (SABR) while the progressive 360p mp4 (format 18,
-    # video + audio in one file) still downloads: take its audio track.
-    if [[ ! -s "$AUDIO_M4A" ]] && is_youtube_url "$URL"; then
-      echo "⚠ audio-only download failed; trying the 360p stream that carries audio…" >&2
-      rm -f "$AUDIO_M4A" "$AUDIO_M4A".part 2>/dev/null
-      yt-dlp "${YTDLP_YOUTUBE_CLIENT_ARGS[@]}" -f "18" \
-             -o "$AUDIO_M4A" --no-warnings -- "$URL" >&2 || true
+    # video + audio in one file) still downloads: take its audio track (YT_AUDIO_FALLBACKS).
+    if is_youtube_url "$URL"; then
+      for entry in "${YT_AUDIO_FALLBACKS[@]}"; do
+        [[ -s "$AUDIO_M4A" ]] && break
+        rm -f "$AUDIO_M4A" "$AUDIO_M4A".part 2>/dev/null
+        yt_fallback "$entry" -o "$AUDIO_M4A" --no-warnings -- "$URL" >&2 || true
+      done
+    fi
+    WHISPER_HINT="$VOCAB_HINT"; HINT_TAG=""
+    [[ -n "$WHISPER_HINT" ]] && HINT_TAG="+vocab"
+    # --auto-vocab: the author's title, channel and chapter titles (never a local file's name)
+    if [[ -z "$WHISPER_HINT" && "$AUTO_VOCAB" == "1" && -z "$LOCAL_FILE" && -s "$OUT/meta.json" ]]; then
+      WHISPER_HINT=$(run_py "$SCRIPT_DIR/vocab-hint.py" --meta "$OUT/meta.json" 2>/dev/null || true)
+      [[ -n "$WHISPER_HINT" ]] && HINT_TAG="+auto-vocab"
+    fi
+    HINT_ARG=()
+    if [[ -n "$WHISPER_HINT" ]]; then
+      HINT_ARG=(--prompt "$WHISPER_HINT")
+      echo "→ Whisper hint:    $WHISPER_HINT"
     fi
     WHISPER_STATUS=""
     if [[ ! -s "$AUDIO_M4A" ]]; then
@@ -376,7 +587,7 @@ if [[ -z "$TRANSCRIPT_TIER" ]] && [[ "$WANT_WHISPER" == "1" ]]; then
       FW_LANG=(); [[ "$VIDEO_LANG" != "NA" ]] && FW_LANG=(--lang "$VIDEO_LANG")
       if [[ "$USE_MLX" == "1" ]]; then
         run_py "$SCRIPT_DIR/mlx-whisper-txt.py" "$AUDIO_WAV" --model "$WHISPER_MODEL" \
-            ${FW_LANG[@]+"${FW_LANG[@]}"} --out "$OUT/whisper-out.fw.txt" 2>&1 | grep -v "Fetching" | tail -3 >&2
+            ${FW_LANG[@]+"${FW_LANG[@]}"} ${HINT_ARG[@]+"${HINT_ARG[@]}"} --out "$OUT/whisper-out.fw.txt" 2>&1 | grep -v "Fetching" | tail -3 >&2
         WHISPER_STATUS=${PIPESTATUS[0]}
       else
         # Each faster-whisper large model holds ~2 GB of RAM. Twelve parallel runs (several agents
@@ -409,7 +620,7 @@ if [[ -z "$TRANSCRIPT_TIER" ]] && [[ "$WANT_WHISPER" == "1" ]]; then
           fi
         fi
         run_py "$SCRIPT_DIR/faster-whisper-txt.py" "$AUDIO_WAV" --model "$WHISPER_MODEL" \
-            ${FW_LANG[@]+"${FW_LANG[@]}"} --out "$OUT/whisper-out.fw.txt" 2>&1 | tail -3 >&2
+            ${FW_LANG[@]+"${FW_LANG[@]}"} ${HINT_ARG[@]+"${HINT_ARG[@]}"} --out "$OUT/whisper-out.fw.txt" 2>&1 | tail -3 >&2
         WHISPER_STATUS=${PIPESTATUS[0]}
         [[ "$WHISPER_LOCKED" == "1" ]] && exec 9>&-
       fi
@@ -428,7 +639,7 @@ if [[ -z "$TRANSCRIPT_TIER" ]] && [[ "$WANT_WHISPER" == "1" ]]; then
       cp "$OUT/whisper-out.fw.txt" "$TRANSCRIPT_TXT"
       LINES=$(wc -l < "$TRANSCRIPT_TXT" 2>/dev/null | tr -d ' ' || echo 0)
       echo "→ transcript:      $TRANSCRIPT_TXT ($LINES lines via $FW_NAME $WHISPER_MODEL)"
-      TRANSCRIPT_TIER="$FW_NAME-$WHISPER_MODEL"
+      TRANSCRIPT_TIER="$FW_NAME-$WHISPER_MODEL$HINT_TAG"
     fi
     # On music-only audio Whisper writes *music* tags or invents a stock phrase
     # ("We'll be right back"). The same check as for subtitles catches both.
@@ -460,6 +671,9 @@ if [[ -z "$TRANSCRIPT_TIER" ]]; then
   TRANSCRIPT_TIER="none"
 fi
 echo "$TRANSCRIPT_TIER" > "$OUT/transcript.source"
+if [[ -n "$VOCAB_HINT" && "$TRANSCRIPT_TIER" != *+vocab ]]; then
+  echo "→ note: --vocab is used only by Whisper, and this transcript did not come from Whisper (add --prefer-whisper to transcribe the audio with the hint)"
+fi
 
 T_TRANSCRIPT_DONE=$(date +%s)
 echo "→ stage 1+2 complete: $((T_TRANSCRIPT_DONE - START_TIME))s"
@@ -516,17 +730,18 @@ if ! find_video; then
   yt-dlp -f "$DASH_FORMAT" \
          --merge-output-format mp4 -o "$OUT/video.%(ext)s" --no-warnings -- "$URL" >&2 || DOWNLOAD_STATUS=$?
 
-  # A failed DASH download can leave a video.f*.mp4 fragment that looks valid
-  # to a broad glob. Remove those fragments before each retry/check.
-  if ! find_video && is_youtube_url "$URL"; then
-    echo "⚠ YouTube media download failed; retrying with the embedded-player client (up to ${MAX_HEIGHT}p)…" >&2
-    rm -f "$OUT"/video.f*.mp4 "$OUT"/video.*.part "$OUT"/video.*.ytdl 2>/dev/null
-    if yt-dlp "${YTDLP_EMBEDDED_CLIENT_ARGS[@]}" -f "$DASH_FORMAT" \
-             --merge-output-format mp4 -o "$OUT/video.%(ext)s" --no-warnings -- "$URL" >&2; then
-      DOWNLOAD_STATUS=0
-    else
-      DOWNLOAD_STATUS=$?
-    fi
+  # YouTube: the fallback clients in YT_VIDEO_FALLBACKS, in order. A failed DASH download can leave a
+  # video.f*.mp4 fragment that looks valid to a broad glob, so remove those before each retry/check.
+  if is_youtube_url "$URL"; then
+    for entry in "${YT_VIDEO_FALLBACKS[@]}"; do
+      find_video && break
+      rm -f "$OUT"/video.f*.mp4 "$OUT"/video.*.part "$OUT"/video.*.ytdl 2>/dev/null
+      if yt_fallback "$entry" --merge-output-format mp4 -o "$OUT/video.%(ext)s" --no-warnings -- "$URL" >&2; then
+        DOWNLOAD_STATUS=0
+      else
+        DOWNLOAD_STATUS=$?
+      fi
+    done
   fi
   # Other sites (e.g. Reddit's v.redd.it HLS) often have only separate video and audio streams, and
   # vertical videos are taller than MAX_HEIGHT, so the format above matches nothing. Retry sorting by
@@ -535,16 +750,6 @@ if ! find_video; then
     echo "⚠ no ${MAX_HEIGHT}p mp4 format; retrying with the best video+audio up to ${MAX_HEIGHT}p on the shorter side…" >&2
     rm -f "$OUT"/video.f*.mp4 "$OUT"/video.*.part "$OUT"/video.*.ytdl 2>/dev/null
     if yt-dlp -f "bv*+ba/b" -S "res:${MAX_HEIGHT}" \
-             --merge-output-format mp4 -o "$OUT/video.%(ext)s" --no-warnings -- "$URL" >&2; then
-      DOWNLOAD_STATUS=0
-    else
-      DOWNLOAD_STATUS=$?
-    fi
-  fi
-  if ! find_video && is_youtube_url "$URL"; then
-    echo "⚠ still failing; last resort: Android progressive stream (usually only 360p)…" >&2
-    rm -f "$OUT"/video.f*.mp4 "$OUT"/video.*.part "$OUT"/video.*.ytdl 2>/dev/null
-    if yt-dlp "${YTDLP_YOUTUBE_CLIENT_ARGS[@]}" -f "best[height<=${MAX_HEIGHT}][ext=mp4]/best[height<=${MAX_HEIGHT}]/18" \
              --merge-output-format mp4 -o "$OUT/video.%(ext)s" --no-warnings -- "$URL" >&2; then
       DOWNLOAD_STATUS=0
     else

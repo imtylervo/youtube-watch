@@ -50,9 +50,10 @@ class DownloadTests(unittest.TestCase):
             end = source.index('EXTRACTOR=', start)
             block = source[start:end]
             preamble = 'set -uo pipefail\nMAX_HEIGHT=480\n'
-            # Include the production client args and URL classifier.
-            preamble += '\n'.join(line for line in source.splitlines()
-                                  if line.startswith(('YTDLP_YOUTUBE_CLIENT_ARGS=', 'YTDLP_EMBEDDED_CLIENT_ARGS='))) + '\n'
+            # Include the production fallback table (one place in the script) and URL classifier.
+            t_start = source.index('# >>> YouTube fallback clients')
+            t_end = source.index('# <<< YouTube fallback clients', t_start)
+            preamble += source[t_start:t_end] + '\n'
             fn_start = source.index('is_youtube_url()')
             fn_end = source.index('\n}\n', fn_start) + 3
             preamble += source[fn_start:fn_end] + '\n'
@@ -90,7 +91,11 @@ class DownloadTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(len(calls), 2)  # the android 360p fallback is never reached
         self.assertIn('youtube:player_client=web_embedded', calls[1])
-        self.assertIn('bestvideo[height<=480]', calls[1][calls[1].index('-f')+1])
+        # checked 2026-12-02: web_embedded serves video-only streams (up to 1080p) and no audio-only
+        # stream, so asking for video+audio fell to the 360p stream; frames need only the picture.
+        self.assertTrue(calls[1][calls[1].index('-f')+1].startswith('bestvideo[height<=480][ext=mp4]/'),
+                        calls[1])
+        self.assertNotIn('+', calls[1][calls[1].index('-f')+1])
         self.assertEqual(artifacts['video.mp4'], b'complete embedded video')
 
     def test_total_failure_rejects_existing_partial_dash_file(self):

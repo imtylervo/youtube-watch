@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Transcribe a 16 kHz mono WAV with faster-whisper into transcript.txt lines.
 
-  faster-whisper-txt.py audio.wav --out transcript.txt [--model large-v3-turbo] [--lang vi]
+  faster-whisper-txt.py audio.wav --out transcript.txt [--model large-v3-turbo] [--lang vi] [--prompt "Godot, Nguyễn"]
 
 Output matches the other tiers: "MM:SS  text" (HH:MM:SS once the audio passes 1 h).
 The --out file appears only after the whole audio is transcribed (written to a .part file, then
@@ -9,6 +9,9 @@ renamed), so a crash leaves no file and a non-zero exit status, never a cut tran
 Uses Silero VAD and does not feed the previous text back in: on a Vietnamese test clip
 whisper.cpp running the same turbo model replaced real speech with an invented
 "subscribe to the channel" line, while this setup transcribed it correctly.
+--prompt (names to spell right, from vocab-hint.py) goes in as hotwords, which faster-whisper puts
+before every 30 s window. initial_prompt would steer only the first window (the previous text is not
+fed back in) and, sent as well, would take a second share of the 448-token context there.
 """
 from __future__ import annotations
 
@@ -39,6 +42,7 @@ def main() -> None:
     ap.add_argument("--out", required=True)
     ap.add_argument("--model", default="large-v3-turbo")
     ap.add_argument("--lang", default=None, help="language code; omit to auto-detect")
+    ap.add_argument("--prompt", default=None, help="names and terms to spell right (vocab-hint.py)")
     args = ap.parse_args()
 
     from faster_whisper import WhisperModel
@@ -46,7 +50,7 @@ def main() -> None:
     audio = read_wav(args.audio)
     model = WhisperModel(args.model, device="cpu", compute_type="int8", cpu_threads=os.cpu_count() or 4)
     segments, info = model.transcribe(audio, language=args.lang, beam_size=5, vad_filter=True,
-                                      condition_on_previous_text=False)
+                                      condition_on_previous_text=False, hotwords=args.prompt or None)
     long = len(audio) / 16000 >= 3600
     last = None
     part = args.out + ".part"

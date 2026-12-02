@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Transcribe a 16 kHz mono WAV with mlx-whisper (Apple Silicon GPU) into transcript.txt lines.
 
-  mlx-whisper-txt.py audio.wav --out transcript.txt [--model large-v3-turbo] [--lang vi]
+  mlx-whisper-txt.py audio.wav --out transcript.txt [--model large-v3-turbo] [--lang vi] [--prompt "Godot"]
   mlx-whisper-txt.py --check [--model large-v3-turbo]   # exit 0 if usable here, else 3
 
 Output matches the other tiers: "MM:SS  text" (HH:MM:SS once the audio passes 1 h).
@@ -9,6 +9,8 @@ Same guards as faster-whisper-txt.py: Silero VAD (borrowed from faster-whisper) 
 speech, and the previous text is not fed back in. When VAD finds no speech the output
 file is left empty, so the caller can tell "music/sound only" from a failed run.
 Exits 3 when the model is not already downloaded (no surprise multi-GB download).
+--prompt (names to spell right, from vocab-hint.py) goes in as initial_prompt. mlx-whisper has no
+hotwords, and without feeding the previous text back in it uses the prompt for the first 30 s window only.
 """
 from __future__ import annotations
 
@@ -67,6 +69,7 @@ def main() -> None:
     ap.add_argument("--check", action="store_true", help="only test that mlx-whisper and the model are here")
     ap.add_argument("--model", default="large-v3-turbo")
     ap.add_argument("--lang", default=None, help="language code; omit to auto-detect")
+    ap.add_argument("--prompt", default=None, help="names and terms to spell right (vocab-hint.py)")
     args = ap.parse_args()
 
     repo = REPOS.get(args.model, args.model)
@@ -94,7 +97,7 @@ def main() -> None:
         return
     result = mlx_whisper.transcribe(
         audio, path_or_hf_repo=repo, language=args.lang, condition_on_previous_text=False,
-        clip_timestamps=clips if clips else "0")
+        clip_timestamps=clips if clips else "0", initial_prompt=args.prompt or None)
     last = None
     part = args.out + ".part"  # renamed only when complete, like faster-whisper-txt.py
     try:
