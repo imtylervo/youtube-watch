@@ -2,6 +2,26 @@
 
 Versions follow [semver](https://semver.org): major = breaking CLI or output change, minor = new feature, patch = fix. The current version is in `VERSION`; each release has a git tag `vX.Y.Z`.
 
+## 4.2.2 (2026-12-02)
+
+Correctness fixes: every run now gives a correct result, marks what failed, or stops with an error that names the stage.
+
+- Fix: a Whisper crash (out of memory, Ctrl-C, any error) was reported as "found no speech" and wrote `transcript.whisper-rejected.txt`, so the video was described as having no voice-over; a crash part-way kept the cut transcript as if complete. Both Whisper scripts now write their file only after a complete run (to a `.part` file, then renamed), and the script checks Whisper's exit status. A crash prints "⚠ Whisper failed (…, exit N) — no transcript" and writes no `transcript.whisper-rejected.txt`. The run keeps the subtitles if there are any; else it still makes the frames (sampled as for a video without speech), sets `transcript.source` / `TRANSCRIPT_TIER` to `whisper-failed`, says in the header of `understanding.md` that the transcript failed, and exits 0.
+- Fix: Chinese, Japanese and Thai speech failed the 15 words/minute check (words were counted by spaces), so real transcripts were thrown away as music-only and good captions were called unreliable. In scripts written without spaces (Chinese, Japanese kana, Thai, Lao, Khmer, Burmese) every 2 characters now count as one word. mlx-whisper's filter for lines invented over music counted the same way and dropped long Chinese segments; it now uses the same count.
+- Fix: a link copied from a playlist (`watch?v=X&list=...`) made yt-dlp walk the whole playlist, and the folder, length and frames could come from the playlist's first video while the transcript came from X. Every yt-dlp call now passes `--no-playlist`.
+- Fix: local files were named by file name only, so `Tết clip.mp4` and `Tốt clip.mp4` (both `T_t_clip`), or two `video.mp4` from different folders, shared one output folder. A local file's folder is now its cleaned name plus a checksum of its full path (`Tết clip-1a2b3c4d`); the same file keeps the same folder. Results of local files watched with 4.2.1 or older stay in the old folder and are not reused.
+- Fix: ids from other sites that had to be cleaned (since 4.2.1 odd characters become `_` and ids are cut at 80) could collide (`clip.v1` and `clip v1`). Such ids now get a checksum of the original id. Ids that were already safe, including every YouTube id, are unchanged, so existing caches keep working.
+- Fix: a run reused `audio.wav` / `audio.m4a`, Whisper output and subtitle files an earlier run left in the folder (with `--no-cleanup`, an interrupted run, or a reused `--out`), so a video could get another video's transcript. They are removed at the start of each run.
+- Fix: when the length was unknown before the download (direct links, some streams) and there was no transcript, the plan held no frames and the run exited 0 with 0 frames; with a transcript the frames stopped at the last spoken line. The downloaded file is now measured and the frames planned again over its real length.
+- Fix: clips with 5 or fewer caption lines (Shorts, TikTok) lost their captions. Any non-empty subtitle file is now accepted and judged by `transcript-quality.py`.
+- Fix: a site that serves only webm (or another container without merging) failed with "video file not found". The script now uses `video.webm`, `video.mkv`, `video.mov`, `video.m4v`, `video.flv` or `video.3gp` as it comes, and cleanup removes those exact names.
+- Fix: Windows with Python 3.14 or older crashed on Vietnamese or Chinese text (the console uses the ANSI code page). Python now runs in UTF-8 mode (`-X utf8`), and the scripts that print text set their output to UTF-8 and name the encoding on every file they open. Tested by simulating a cp1252 console on macOS, not on Windows.
+- Fix: `--max-frames 0` crashed the planner and the run still exited 0 with no frames. `--max-frames` must now be a whole number of 1 or more, and a failing frame plan (Stage 3) or frame extraction (Stage 4) stops the run with exit 1 and the stage name.
+- Fix: a quoted `"~/clip.mp4"` was treated as a link. A leading `~/` is now expanded.
+- Fix: an explicit `YOUTUBE_WATCH_PYTHON` was ignored when the skill had its own `.venv`. It now always wins. `get-transcript.py` also reads `youtube.com/live/<id>` links.
+- Fix: inline Python (`python -c`) ran with the caller's folder first on its import path, so a `json.py` or `datetime.py` there was imported and run. Inline code (standard library only) now runs isolated (`-I`), and the package checks for youtube-transcript-api and faster-whisper run from the skill's own folder. Script calls (`python script.py`) already looked in the script's folder, not the caller's, and are unchanged, so packages installed with `pip install --user` keep working.
+- Confirmed with a test: a relative `--out` gets its `overview.jpg` (fixed in 4.2.1).
+
 ## 4.2.1 (2026-12-02)
 
 Safety fixes. Output paths are unchanged.

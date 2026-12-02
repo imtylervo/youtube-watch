@@ -4,7 +4,8 @@
 Exit 0 = fine. Exit 1 = unreliable; the reason is printed on stdout.
 Unreliable means: no caption lines at all, more than half the lines are only
 tags like [Music] / [Âm nhạc] / *music* / ♪, or (for videos of a minute or more) fewer than
-15 spoken words per minute.
+15 spoken words per minute. Chinese, Japanese, Thai, Lao, Khmer and Burmese put no spaces
+between words, so there every 2 characters count as one word.
 
 Usage: transcript-quality.py <transcript.txt> [--duration SECONDS]
        (duration defaults to the last timestamp in the file)
@@ -20,6 +21,16 @@ MIN_WORDS_PER_MIN = 15
 MAX_TAG_SHARE = 0.5
 LINE = re.compile(r"^(?:(\d+):)?(\d{1,2}):(\d{2})\s+(.*)$")
 TAG_ONLY = re.compile(r"^(?:[\[\(][^\]\)]*[\]\)]|\*[^*]*\*|[♪♫\s]+)$")  # [Music] (Music) *music* ♪
+# Scripts written without spaces between words: Thai, Lao, Myanmar, Khmer, kana, CJK ideographs,
+# CJK compatibility ideographs, half-width katakana.
+NO_SPACE_CHARS = re.compile("[\u0e00-\u0eff\u1000-\u109f\u1780-\u17ff\u3040-\u30ff\u3400-\u4dbf"
+                            "\u4e00-\u9fff\uf900-\ufaff\uff66-\uff9f]")
+
+
+def word_count(text: str) -> int:
+    """Words separated by spaces, plus one word per 2 characters of the scripts above."""
+    no_space = len(NO_SPACE_CHARS.findall(text))
+    return len(NO_SPACE_CHARS.sub(" ", text).split()) + (no_space + 1) // 2
 
 
 def main() -> int:
@@ -45,7 +56,7 @@ def main() -> int:
 
     duration = args.duration or max(ts for ts, _ in entries)
     if duration >= 60:
-        words = sum(len(t.split()) for _, t in entries if not TAG_ONLY.match(t))
+        words = sum(word_count(t) for _, t in entries if not TAG_ONLY.match(t))
         per_min = words / (duration / 60)
         if per_min < MIN_WORDS_PER_MIN:
             print(f"only {per_min:.0f} words/min (under {MIN_WORDS_PER_MIN})")

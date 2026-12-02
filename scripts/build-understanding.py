@@ -280,6 +280,7 @@ def main() -> int:
         (work / "sections").mkdir(exist_ok=True)
         for name, text in sections.items():
             (work / "sections" / name).write_text(text, encoding="utf-8")
+    sys.stdout.reconfigure(encoding="utf-8")  # Windows consoles default to the ANSI code page
     sys.stdout.write(main_md)
     return 0
 

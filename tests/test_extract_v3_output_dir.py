@@ -53,6 +53,28 @@ class OutputDirTests(unittest.TestCase):
         self.assertRegex(a, r'[A-Za-z0-9]')
         self.assertNotEqual(a, b)
 
+    def test_ids_that_differ_only_in_replaced_characters_get_different_folders(self):
+        a = self.out_dir_for('https://example.com/a', '#!/bin/sh\necho "clip.v1|NA|NA"\n')
+        b = self.out_dir_for('https://example.com/b', '#!/bin/sh\necho "clip v1|NA|NA"\n')
+        c = self.out_dir_for('https://example.com/c', '#!/bin/sh\necho "clip_v1|NA|NA"\n')
+        self.assertEqual(c, 'clip_v1')  # unchanged ids stay exactly as they were
+        self.assertEqual(len({a, b, c}), 3, (a, b, c))
+        self.assertTrue(a.startswith('clip_v1-'), a)
+        self.assertEqual(a, self.out_dir_for('https://example.com/a2', '#!/bin/sh\necho "clip.v1|NA|NA"\n'))
+
+    def test_long_ids_that_share_their_first_80_characters_get_different_folders(self):
+        long_a = 'a' * 90 + 'x'
+        long_b = 'a' * 90 + 'y'
+        a = self.out_dir_for('https://example.com/a', f'#!/bin/sh\necho "{long_a}|NA|NA"\n')
+        b = self.out_dir_for('https://example.com/b', f'#!/bin/sh\necho "{long_b}|NA|NA"\n')
+        self.assertNotEqual(a, b)
+        for name in (a, b):
+            self.assertRegex(name, r'^[A-Za-z0-9_-]{1,80}$')
+
+    def test_a_youtube_id_with_a_dash_is_kept_as_it_is(self):
+        self.assertEqual(self.out_dir_for('https://www.youtube.com/watch?v=a-b_c-d_e-f',
+                                          '#!/bin/sh\necho "a-b_c-d_e-f|NA|60"\n'), 'a-b_c-d_e-f')
+
 
 if __name__ == '__main__':
     unittest.main()

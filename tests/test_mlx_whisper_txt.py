@@ -24,6 +24,11 @@ class InventedTests(unittest.TestCase):
     def test_long_dense_speech_is_kept(self):
         self.assertFalse(mlx.invented({"start": 0, "end": 25}, " ".join(["chữ"] * 60)))
 
+    def test_long_dense_chinese_speech_is_kept(self):
+        # no spaces: 25 s of real speech is one "word" when counted by spaces
+        text = "大家好今天我们来讲一下这个问题我们先看第一个例子然后再看第二个例子最后总结一下" * 2
+        self.assertFalse(mlx.invented({"start": 0, "end": 25}, text))
+
 
 class CacheTests(unittest.TestCase):
     def test_model_counts_as_cached_only_with_snapshots(self):

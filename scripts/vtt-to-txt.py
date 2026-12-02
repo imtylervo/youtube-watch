@@ -47,6 +47,7 @@ def main() -> int:
         sys.stderr.write(__doc__)
         return 64
     src = Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace")
+    sys.stdout.reconfigure(encoding="utf-8")  # Windows consoles default to the ANSI code page
     for line in convert(src):
         print(line)
     return 0

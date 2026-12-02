@@ -22,12 +22,12 @@ After the script finishes, the workdir is `~/.cache/yt-watch/<video-id>/`. **Rea
 ```
 ~/.cache/yt-watch/<id>/
 ├── transcript.txt          MM:SS  text   (or HH:MM:SS for >1h)
-├── transcript.source       which tier won: youtube-api | yt-dlp-vtt | mlx-whisper-<model> | faster-whisper-<model> | none
+├── transcript.source       which tier won: youtube-api | yt-dlp-vtt | mlx-whisper-<model> | faster-whisper-<model> | none | whisper-failed
 ├── plan.json               video classification + extraction zones
 ├── frames/frame_NNNN.jpg   smart-sampled frames (near-identical ones dropped)
 ├── overview.jpg            ~20 frames spread over the video in ONE picture (times in overview.txt)
 ├── sheets/sheet_NN.jpg     ★ EVERY frame, 16 per picture, labelled "NNNN MM:SS" (list in sheets/index.txt)
-├── transcript.whisper-rejected.txt  only when Whisper heard no speech (music/sound only)
+├── transcript.whisper-rejected.txt  only when Whisper ran fine and heard no speech (music/sound only)
 ├── frame_index.txt         frame_NNNN.jpg → MM:SS → label (normal | dense | scene)
 ├── ocr.tsv                 frame → on-screen text (only with --ocr)
 ├── meta.json               the author's title / description / chapters
@@ -54,7 +54,9 @@ The log and `understanding.md` state the real resolution; if it is below what yo
 
 Subtitles follow the video's own language (not the machine-translated English track). Whisper defaults to `large-v3-turbo` (multilingual) and gets the video's language. On Vietnamese, YouTube's own captions are still more accurate than Whisper, so use `--prefer-whisper` only when captions are missing or bad. mlx-whisper (Apple Silicon) never downloads a model: it runs only when the model is already in `~/.cache/huggingface`. faster-whisper (the VPS setup) downloads the model by name on first use.
 
-Override frame budget directly with `--max-frames N` (e.g. `500` for 5h+ videos).
+Override frame budget directly with `--max-frames N` (e.g. `500` for 5h+ videos; at least 1).
+
+A playlist link (`watch?v=X&list=...`) watches video X only. A local file's folder is its name plus a checksum of its full path (`talk-1a2b3c4d`), so two files with the same or similar names never share a folder.
 
 `--out DIR` writes somewhere else than the cache. The script refuses a folder that already holds files and was not made by it (every folder it makes carries a hidden `.yt-watch-run` file), and a folder that contains the local video itself. Use a new or empty folder. A local video is linked into the output folder as `video.mp4`, never copied, moved or deleted.
 
@@ -67,13 +69,14 @@ On Linux at most 2 faster-whisper runs go at once (each holds ~2 GB RAM); extra 
    - **A. youtube-transcript-api** — instant when the video has captions.
    - **B. yt-dlp `--write-auto-subs`** — fast (10-30s), covers most others.
    - **C. Local Whisper STT** — mlx-whisper on Apple Silicon when its model is already downloaded (GPU: ~11 s for 5 min of audio), else faster-whisper (CPU). Both use Silero VAD and are installed in the skill's `.venv` from `requirements.txt`. Slow (1-10 min), only when A+B fail (livestreams that haven't generated captions yet, private videos, audio-only sources).
-   - **Unreliable subtitles count as a failure.** After A or B, `transcript-quality.py` checks them: no caption lines, more than half just `[Music]`-style tags, or under 15 spoken words/minute (videos ≥1 min). If so the script says why and tries Whisper on the audio; if Whisper yields nothing it keeps the subtitles (a copy is saved as `transcript.subs.txt`). Good subtitles are always used as-is — audio is never touched.
+   - **Unreliable subtitles count as a failure.** After A or B (any non-empty subtitle file, however short), `transcript-quality.py` checks them: no caption lines, more than half just `[Music]`-style tags, or under 15 spoken words/minute (videos ≥1 min; in Chinese, Japanese, Thai and other scripts without spaces every 2 characters count as a word). If so the script says why and tries Whisper on the audio; if Whisper yields nothing it keeps the subtitles (a copy is saved as `transcript.subs.txt`). Good subtitles are always used as-is — audio is never touched.
    - **Whisper output gets the same check.** On music-only audio Whisper writes `*music*` tags or invents a stock phrase ("We'll be right back"). If it fails, the video counts as having no speech (`no-speech` plan) and the rejected text is kept as `transcript.whisper-rejected.txt`. When that file exists, say the video has no voice-over (music/sound only), not that the transcript failed.
+   - **A Whisper crash is a failure, not silence.** If Whisper stops with an error (out of memory, interrupted), the log says "⚠ Whisper failed (…, exit N) — no transcript" and no `transcript.whisper-rejected.txt` is written. With subtitles to fall back on the run keeps them. Without, the run still makes the frames (sampled as for a video without speech), `transcript.source` and `TRANSCRIPT_TIER` are `whisper-failed`, and `understanding.md` says in its header that the transcript failed. Then tell the user the transcript failed and why (Whisper crashed; rerun, or try `--whisper-model small`), and describe only what the frames show. Never say the video is silent or has no voice-over.
    - **Audio download fallback:** audio-only formats can all fail with HTTP 403 while the 360p stream that carries audio (format 18) still works; the script takes the audio from it.
 3. **`analyze-transcript.py`** reads the transcript, regex-detects speaker visual references (`look-here` / `next-slide` / `code-action` / `click-action` / `screen-share` / `diagram` / `demo`), classifies the video as `tutorial-code` / `demo-ui` / `slide-presentation` / `livestream-chat` / `talking-head` / `vlog` / `mixed` (or `no-speech` when there is no transcript: then frames every 3 s over the video's real length), and emits a JSON plan with extraction zones. Clips up to 3 minutes (Shorts, Reddit, TikTok) get at least one frame every 5 s whatever their type.
-4. **yt-dlp video DL** at the chosen resolution, then **`extract-frames-from-plan.py`** ffmpeg-seek-and-grabs one frame per planned timestamp.
+4. **yt-dlp video DL** at the chosen resolution, then **`extract-frames-from-plan.py`** ffmpeg-seek-and-grabs one frame per planned timestamp. A site that serves only webm (or mkv, mov, ...) is used as it comes. When the length was unknown before the download (direct links), the file is measured and the frames are planned again over its real length. If the plan or the extraction fails, the run stops with exit 1 and names the stage.
    - Also adds a frame at every scene change (a hard cut, or a gradual one — a fade, a graphic building up — once the new picture holds; a moving camera does not count), drops near-identical frames, and — when the picture changes at least once a minute (independent of language or what the speaker says) — samples the ordinary zones at least every 10 s. This is a coarse signal: it also fires on edited talking-head videos (+~40% frames of a face), which is the accepted cost of not missing a static screen the speaker points at.
-5. **Combined `understanding.md`** + cleanup. Cleanup deletes only these names in the output folder: `video.mp4` (for a local video, only the link to it), `video.m4a`, `audio.m4a`, `audio.wav`, `whisper-out.*`, and yt-dlp's leftover parts (`video.f*.mp4`, `video.f*.m4a`, `video.*.part`, `video.*.ytdl`, `audio.m4a.part`, `audio.m4a.ytdl`). A rerun overwrites the script's own earlier results (the files in the output layout above); inside `frames/`, `sheets/` and `sections/` it removes only `frame_NNNN.jpg`, `sheet_NN.jpg` + `index.txt` and `section_NN.md`, so anything else there stays. `--no-cleanup` keeps the media.
+5. **Combined `understanding.md`** + cleanup. Cleanup deletes only these names in the output folder: `video.mp4` (for a local video, only the link to it), `video.webm`, `video.mkv`, `video.mov`, `video.m4v`, `video.flv`, `video.3gp`, `video.m4a`, `audio.m4a`, `audio.wav`, `whisper-out.*`, and yt-dlp's leftover parts (`video.f*.mp4`, `video.f*.m4a`, `video.f*.webm`, `video.*.part`, `video.*.ytdl`, `audio.m4a.part`, `audio.m4a.ytdl`). A rerun overwrites the script's own earlier results (the files in the output layout above); inside `frames/`, `sheets/` and `sections/` it removes only `frame_NNNN.jpg`, `sheet_NN.jpg` + `index.txt` and `section_NN.md`, so anything else there stays. `--no-cleanup` keeps the media.
 
 ## Why content-aware (vs fixed sampling)
 

@@ -13,8 +13,11 @@ from pathlib import Path
 args = sys.argv[1:]
 with open(os.environ['YTDLP_LOG'], 'a') as log:
     log.write(json.dumps(args) + '\n')
-output = Path(args[args.index('-o') + 1].replace('%(ext)s', 'mp4'))
 mode = os.environ['YTDLP_MODE']
+output = Path(args[args.index('-o') + 1].replace('%(ext)s', 'webm' if mode == 'webm-only' else 'mp4'))
+if mode == 'webm-only':
+    output.write_bytes(b'complete webm video')
+    sys.exit(0)
 android = 'youtube:player_client=android' in args
 embedded = 'youtube:player_client=web_embedded' in args
 if mode == 'default-success' and not android:
@@ -58,7 +61,7 @@ class DownloadTests(unittest.TestCase):
             result = subprocess.run(['bash', '-c', preamble + block],
                                     env=env, text=True, capture_output=True, timeout=10)
             calls = [json.loads(line) for line in (root/'calls').read_text().splitlines()]
-            artifacts = {p.name: p.read_bytes() for p in out.glob('*.mp4')}
+            artifacts = {p.name: p.read_bytes() for p in out.glob('video*') if p.is_file()}
             return result, calls, artifacts
 
     def test_default_success_keeps_quality_and_skips_fallback(self):
@@ -96,6 +99,13 @@ class DownloadTests(unittest.TestCase):
         self.assertEqual(len(calls), 3)
         self.assertIn('video.f248.mp4', artifacts)
         self.assertNotIn('video saved:', result.stdout)
+
+    def test_a_webm_only_site_is_used_without_retrying(self):
+        result, calls, artifacts = self.run_case('webm-only', 'https://example.com/clip.webm')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(calls), 1)
+        self.assertRegex(result.stdout, r'video saved: +\S*/video\.webm')
+        self.assertEqual(artifacts['video.webm'], b'complete webm video')
 
     def test_non_youtube_failure_does_not_retry_android(self):
         result, calls, _ = self.run_case('fail-fragment', 'https://example.com/video.mp4')

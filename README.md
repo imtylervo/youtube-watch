@@ -83,9 +83,11 @@ A local file works too (the transcript then comes from Whisper on its audio):
 ~/.claude/skills/youtube-watch/scripts/extract-v3.sh ~/Movies/talk.mp4
 ```
 
-Output in `~/.cache/yt-watch/<video-id>/`:
+A link copied from a playlist (`watch?v=X&list=...`) watches video X only.
+
+Output in `~/.cache/yt-watch/<video-id>/` (a local file: its name plus a checksum of its full path, e.g. `talk-1a2b3c4d`; an id from another site that held other characters, or was longer than 80, also gets such a checksum):
 - `transcript.txt` — `MM:SS  text` timeline
-- `transcript.source` — which tier won (`youtube-api` / `yt-dlp-vtt` / `mlx-whisper-<model>` / `faster-whisper-<model>` / `none`)
+- `transcript.source` — which tier won (`youtube-api` / `yt-dlp-vtt` / `mlx-whisper-<model>` / `faster-whisper-<model>` / `none`, or `whisper-failed` when Whisper crashed)
 - `plan.json` — video classification + frame extraction zones
 - `frames/frame_NNNN.jpg` — smart-sampled frames
 - `frame_index.txt` — frame → timestamp + label (`normal` / `dense` / `scene`)
@@ -107,6 +109,8 @@ extract-v3.sh URL --quality max        # 1080p (code, dense slides)
 
 Other flags: `--ocr` (on-screen text, needs tesseract), `--prefer-whisper` (skip subtitles, transcribe the audio), `--whisper-model NAME` (`large-v3-turbo` default; `large-v3`, `small`, `base`), `--no-whisper`, `--out DIR`, `--no-cleanup`.
 
+A run that cannot give a correct result stops with an error naming the stage (exit 1): bad flags, or the frame plan / frame extraction failing. If Whisper crashes and there are no subtitles, the run still makes the frames and marks the transcript as failed (`transcript.source` = `whisper-failed`).
+
 `--out DIR` must be a new or empty folder, or one the script made before (it leaves a hidden `.yt-watch-run` file there); a folder with other files, or the folder the local video is in, is refused so cleanup can never delete your files.
 
 ### Override frame budget
@@ -125,8 +129,9 @@ Stage 2: 3-tier transcript fallback
   Tier B: yt-dlp --write-auto-subs — 10-30s, covers most others (the video's own
           language, rolling captions de-duplicated)
   Tier C: local Whisper (mlx-whisper, else faster-whisper) — only when A+B fail OR the subtitles look unreliable
-          (empty, mostly [Music], < 15 words/min); keeps the subtitles if Whisper
-          also fails. Livestreams without captions, private videos, etc.
+          (empty, mostly [Music], < 15 words/min; Chinese/Japanese/Thai: 2 characters = 1 word);
+          keeps the subtitles if Whisper also fails. Livestreams without captions, private videos, etc.
+          A Whisper crash is marked whisper-failed, never "no speech"
 
 Stage 3: analyze-transcript.py
   — regex-detect speaker visual references:
@@ -142,14 +147,15 @@ Stage 3: analyze-transcript.py
   — emit JSON plan: zones (dense / normal / sparse) + frame budget
 
 Stage 4: yt-dlp video download at chosen quality (default client → embedded-player
-         client → Android 360p if YouTube 403s), then extract-frames-from-plan.py:
+         client → Android 360p if YouTube 403s; sites that serve only webm/mkv/... are
+         used as they come; length unknown beforehand → measured and re-planned), then extract-frames-from-plan.py:
          planned timestamps + scene-change frames (hard cuts, and gradual
          changes once the new picture holds), denser when the picture keeps
          changing, near-identical frames dropped
 
 Stage 5: make-overview.py → overview.jpg; optional ocr-frames.py;
          build-understanding.py → understanding.md (About + timeline; contents +
-         sections/ for long videos). Cleanup heavy media (video.mp4, audio.m4a,
+         sections/ for long videos). Cleanup heavy media (video.mp4/.webm/..., audio.m4a,
          audio.wav, whisper output, by exact name) — keep just the digest-ready artifacts. Final workdir is
          ~5-30MB instead of 1-3GB.
 ```

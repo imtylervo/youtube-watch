@@ -4,6 +4,8 @@
   faster-whisper-txt.py audio.wav --out transcript.txt [--model large-v3-turbo] [--lang vi]
 
 Output matches the other tiers: "MM:SS  text" (HH:MM:SS once the audio passes 1 h).
+The --out file appears only after the whole audio is transcribed (written to a .part file, then
+renamed), so a crash leaves no file and a non-zero exit status, never a cut transcript.
 Uses Silero VAD and does not feed the previous text back in: on a Vietnamese test clip
 whisper.cpp running the same turbo model replaced real speech with an invented
 "subscribe to the channel" line, while this setup transcribed it correctly.
@@ -47,13 +49,20 @@ def main() -> None:
                                       condition_on_previous_text=False)
     long = len(audio) / 16000 >= 3600
     last = None
-    with open(args.out, "w", encoding="utf-8") as f:
-        for seg in segments:
-            text = seg.text.strip()
-            if not text or text == last:
-                continue
-            f.write(f"{stamp(seg.start, long)}  {text}\n")
-            last = text
+    part = args.out + ".part"
+    try:
+        # segments is lazy: the decoding (and any crash) happens inside this loop
+        with open(part, "w", encoding="utf-8") as f:
+            for seg in segments:
+                text = seg.text.strip()
+                if not text or text == last:
+                    continue
+                f.write(f"{stamp(seg.start, long)}  {text}\n")
+                last = text
+        os.replace(part, args.out)
+    finally:
+        if os.path.exists(part):
+            os.remove(part)
     print(f"language: {info.language}", file=sys.stderr)
 
 

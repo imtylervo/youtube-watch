@@ -30,7 +30,7 @@ def extract_video_id(url_or_id: str) -> str:
     if len(url_or_id) == 11 and not url_or_id.startswith("http"):
         return url_or_id
     patterns = [
-        r"(?:v=|/v/|youtu\.be/|/embed/|/shorts/)([0-9A-Za-z_-]{11})",
+        r"(?:v=|/v/|youtu\.be/|/embed/|/shorts/|/live/)([0-9A-Za-z_-]{11})",
     ]
     for pat in patterns:
         m = re.search(pat, url_or_id)
@@ -94,6 +94,7 @@ def main() -> int:
 
     out_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     sys.stderr.write(f"✓ wrote {len(lines)} transcript lines to {out_path}\n")
+    sys.stdout.reconfigure(encoding="utf-8")  # Windows consoles default to the ANSI code page
     print(str(out_path))
     return 0
 

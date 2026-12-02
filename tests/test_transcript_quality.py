@@ -56,6 +56,38 @@ class TranscriptQualityTests(unittest.TestCase):
         rc, _ = check(sparse)  # no --duration: 30 minutes from the last line
         self.assertEqual(rc, 1)
 
+    def test_dense_chinese_speech_is_fine(self):
+        # no spaces between words: one Whisper line every 5 s for 3 min (12 "words"/min by spaces)
+        lines = [f"{i * 5 // 60:02d}:{i * 5 % 60:02d}  大家好今天我们来讲一下这个问题" for i in range(36)]
+        rc, why = check(lines, duration=180)
+        self.assertEqual(rc, 0, why)
+
+    def test_dense_japanese_speech_is_fine(self):
+        lines = [f"{i * 5 // 60:02d}:{i * 5 % 60:02d}  皆さんこんにちは今日はこの問題について話します" for i in range(36)]
+        rc, why = check(lines, duration=180)
+        self.assertEqual(rc, 0, why)
+
+    def test_dense_thai_speech_is_fine(self):
+        lines = [f"{i * 5 // 60:02d}:{i * 5 % 60:02d}  สวัสดีครับวันนี้เราจะมาพูดถึงปัญหานี้" for i in range(36)]
+        rc, why = check(lines, duration=180)
+        self.assertEqual(rc, 0, why)
+
+    def test_vietnamese_speech_with_sparse_lines_is_fine(self):
+        lines = [f"{i * 5 // 60:02d}:{i * 5 % 60:02d}  hôm nay mình nói về chuyện này" for i in range(36)]
+        rc, why = check(lines, duration=180)
+        self.assertEqual(rc, 0, why)
+
+    def test_sparse_chinese_is_still_poor(self):
+        lines = [f"{m:02d}:00  谢谢" for m in range(10)]
+        rc, why = check(lines, duration=600)
+        self.assertEqual(rc, 1)
+        self.assertIn("words/min", why)
+
+    def test_chinese_music_tags_are_poor(self):
+        lines = ["00:00  [音乐]", "00:20  [音乐]", "00:40  [音乐]", "01:00  大家好"]
+        rc, why = check(lines, duration=80)
+        self.assertEqual(rc, 1)
+
     def test_placeholder_transcript_is_poor(self):
         rc, _ = check(["(no transcript available)"], duration=300)
         self.assertEqual(rc, 1)

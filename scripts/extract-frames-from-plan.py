@@ -202,7 +202,7 @@ def main() -> int:
     if not video.exists():
         sys.stderr.write(f"video not found: {video}\n")
         return 2
-    plan = json.loads(Path(args.plan).read_text())
+    plan = json.loads(Path(args.plan).read_text(encoding="utf-8"))
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     for stale in out_dir.glob("frame_*.jpg"):  # numbering changes between runs

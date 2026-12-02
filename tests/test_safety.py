@@ -183,7 +183,7 @@ class WhisperSlotTests(unittest.TestCase):
     def run_lock(self, flock_exit, replace=("", "")):
         source = SCRIPT.read_text()
         start = source.index("# Each faster-whisper large model")
-        end = source.index('"$PYTHON" "$SCRIPT_DIR/faster-whisper-txt.py"', start)
+        end = source.index('run_py "$SCRIPT_DIR/faster-whisper-txt.py"', start)
         block = source[start:end].replace(*replace)
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

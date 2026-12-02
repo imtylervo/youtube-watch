@@ -136,10 +136,21 @@ class AnalyzeNoSpeechTests(unittest.TestCase):
         plan = self.plan_for(lines, "--duration", "1200")
         self.assertEqual(plan["zones"][0]["every_sec"], 30)
 
-    def test_unknown_length_and_no_speech_keeps_minimal_plan(self):
-        plan = self.plan_for(["(no transcript available)"])
-        self.assertEqual(plan["duration_sec"], 0)
-        self.assertEqual(plan["zones"], [])
+    def test_unknown_length_and_no_speech_is_planned_over_the_probed_length(self):
+        # The analyzer alone cannot know the length; extract-v3.sh ffprobes the downloaded file and
+        # passes it in (end to end: test_correctness.DownloadTests). The plan then covers the video.
+        plan = self.plan_for(["(no transcript available)"], "--duration", "30")
+        self.assertEqual(plan["duration_sec"], 30)
+        self.assertEqual(plan["zones"][-1]["end_sec"], 30)
+
+    def test_zero_max_frames_is_refused_without_a_traceback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "transcript.txt"
+            src.write_text("00:01  hello", encoding="utf-8")
+            r = subprocess.run([sys.executable, str(SCRIPT), str(src), "--max-frames", "0", "--duration", "60"],
+                               capture_output=True, text=True)
+            self.assertNotEqual(r.returncode, 0)
+            self.assertNotIn("Traceback", r.stderr)
 
 
 if __name__ == "__main__":

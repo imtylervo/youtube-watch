@@ -219,11 +219,18 @@ def plan_zones(duration_sec: int, video_type: str, key_moments: list[dict],
     return zones, total_frames
 
 
+def positive_int(value: str) -> int:
+    n = int(value) if value.strip().isdigit() else 0
+    if n < 1:
+        raise argparse.ArgumentTypeError(f"must be a whole number of 1 or more, not {value!r}")
+    return n
+
+
 def main() -> int:
     p = argparse.ArgumentParser()
     p.add_argument("transcript", help="Path to transcript.txt")
     p.add_argument("--out", default="-", help="Path to output plan JSON (default: stdout)")
-    p.add_argument("--max-frames", type=int, default=300)
+    p.add_argument("--max-frames", type=positive_int, default=300)
     p.add_argument("--duration", type=float, default=0,
                    help="real video length in seconds (0 = unknown, use the transcript)")
     args = p.parse_args()
@@ -259,6 +266,7 @@ def main() -> int:
 
     output = json.dumps(plan, ensure_ascii=False, indent=2)
     if args.out == "-":
+        sys.stdout.reconfigure(encoding="utf-8")  # Windows consoles default to the ANSI code page
         print(output)
     else:
         Path(args.out).write_text(output, encoding="utf-8")

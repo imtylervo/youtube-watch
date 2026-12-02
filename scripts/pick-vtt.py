@@ -50,6 +50,7 @@ def main() -> int:
     chosen = pick(files, sys.argv[2] if len(sys.argv) > 2 else "")
     if chosen is None:
         return 1
+    sys.stdout.reconfigure(encoding="utf-8")  # Windows consoles default to the ANSI code page
     print(chosen)
     return 0
 

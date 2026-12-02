@@ -15,6 +15,10 @@ from __future__ import annotations
 import argparse
 import os
 import sys
+from importlib import import_module
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+word_count = import_module("transcript-quality").word_count  # also counts Chinese/Japanese/Thai
 
 # mlx-community repo for each whisper model name the skill uses
 REPOS = {
@@ -41,7 +45,7 @@ def invented(seg: dict, text: str) -> bool:
     """A segment spanning a whole ~30 s window with a few words is a stock line made up
     over music ("Hãy subscribe cho kênh ..."); real speech runs ~2-4 words per second."""
     span = seg["end"] - seg["start"]
-    return span >= 20 and len(text.split()) / span < 1.0
+    return span >= 20 and word_count(text) / span < 1.0
 
 
 def speech_clips(audio) -> list[float] | None:
@@ -78,8 +82,6 @@ def main() -> None:
     if not args.audio or not args.out:
         ap.error("audio and --out are required")
 
-    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-    from importlib import import_module
     read_wav = import_module("faster-whisper-txt").read_wav
     import mlx_whisper
 
@@ -87,20 +89,26 @@ def main() -> None:
     clips = speech_clips(audio)
     long = len(audio) / 16000 >= 3600
     if clips == []:
-        open(args.out, "w").close()
+        open(args.out, "w", encoding="utf-8").close()
         print("no speech found by VAD", file=sys.stderr)
         return
     result = mlx_whisper.transcribe(
         audio, path_or_hf_repo=repo, language=args.lang, condition_on_previous_text=False,
         clip_timestamps=clips if clips else "0")
     last = None
-    with open(args.out, "w", encoding="utf-8") as f:
-        for seg in result["segments"]:
-            text = seg["text"].strip()
-            if not text or text == last or invented(seg, text):
-                continue
-            f.write(f"{stamp(seg['start'], long)}  {text}\n")
-            last = text
+    part = args.out + ".part"  # renamed only when complete, like faster-whisper-txt.py
+    try:
+        with open(part, "w", encoding="utf-8") as f:
+            for seg in result["segments"]:
+                text = seg["text"].strip()
+                if not text or text == last or invented(seg, text):
+                    continue
+                f.write(f"{stamp(seg['start'], long)}  {text}\n")
+                last = text
+        os.replace(part, args.out)
+    finally:
+        if os.path.exists(part):
+            os.remove(part)
     print(f"language: {result.get('language')}", file=sys.stderr)
 
 
