@@ -62,8 +62,11 @@
 #   understanding.md        — start here: about + timeline (or contents, if long)
 #   sections/section_NN.md  — the timeline, in pieces, for long videos (each names its sheets)
 #   comments.md (+ .json)   — viewers' comments (only with --comments)
+#   frames.json             — every frame with its time, label, sheet, section, speech and OCR, as data
 #   run.json                — the settings of this run: a rerun with the same settings reuses the
 #                             transcript, plan and frames instead of downloading and transcribing again
+#
+# The cache folder also holds library.db, a search index over every run (scripts/library.py).
 
 set -uo pipefail
 
@@ -1007,10 +1010,19 @@ if ! run_py "$SCRIPT_DIR/build-understanding.py" "$OUT" --header "$HEADER_MD" ${
 fi
 rm -f "$HEADER_MD"
 echo "→ understanding:   $UNDERSTAND ($(wc -l < "$UNDERSTAND") lines)"
+# The same frames, speech and on-screen text as data (also on a rerun that reused the work).
+rm -f "$OUT/frames.json" "$OUT/frames.json.part"
+run_py "$SCRIPT_DIR/make-frames-json.py" "$OUT" --video-id "$VID_ID" --duration "$DURATION" \
+    --resolution "$RESOLUTION" "${RUN_SETTINGS[@]}" \
+  && echo "→ frames.json:     $OUT/frames.json" \
+  || echo "⚠ could not write $OUT/frames.json — going on without it" >&2
 # This run is complete: record its settings, so a rerun with the same ones can reuse the work.
 run_py "$SCRIPT_DIR/run-state.py" write "$OUT" --resolution "$RESOLUTION" \
     ${RUN_LOCAL[@]+"${RUN_LOCAL[@]}"} "${RUN_SETTINGS[@]}" \
   || echo "⚠ could not write $OUT/run.json — the next run will redo everything" >&2
+# Add the finished run to the library (a search over every video watched). Never fails the run.
+run_py "$SCRIPT_DIR/library.py" --root "$CACHE_ROOT" index "$OUT" >/dev/null \
+  || echo "⚠ could not add this run to the library (library.db) — search will not find it until \`library.py reindex\`" >&2
 echo
 
 # ─── Cleanup heavy media ────────────────────────────────────────────────────

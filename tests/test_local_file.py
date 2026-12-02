@@ -17,7 +17,7 @@ class LocalFileTests(unittest.TestCase):
             out = Path(tmp) / "out"
             r = subprocess.run(["bash", str(SCRIPT), str(src), "--no-whisper", "--out", str(out)],
                                capture_output=True, text=True, timeout=300,
-                               env=dict(os.environ, YOUTUBE_WATCH_PYTHON=os.environ.get("PYTHON", "python3")))
+                               env=dict(os.environ, HOME=tmp, YOUTUBE_WATCH_PYTHON=os.environ.get("PYTHON", "python3")))  # own cache and library
             self.assertEqual(r.returncode, 0, r.stderr[-800:])
             self.assertTrue(src.exists(), "the user's file must not be deleted")
             self.assertGreater(len(list((out / "frames").glob("frame_*.jpg"))), 0)
