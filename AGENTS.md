@@ -4,9 +4,9 @@ Usage is in `README.md` and `SKILL.md`. These are the rules for changing the cod
 
 ## Tests
 
-- Full suite: `python3 -m unittest discover tests` (about 300 tests, a few minutes). pytest is not needed.
+- Full suite: `python3 -m unittest discover tests` (a few minutes). pytest is not needed.
 - One file: `python3 -m unittest discover tests -p 'test_library.py'`. The dotted form (`python3 -m unittest tests.test_library`) fails: `tests/` has no `__init__.py`.
-- A fix comes with a test that fails on the old code. Do not weaken or delete a test to get green.
+- Do not weaken, skip or delete a test to get green.
 
 ## Code
 
