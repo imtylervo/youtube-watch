@@ -102,8 +102,12 @@ Output in `~/.cache/yt-watch/<video-id>/` (a local file: its name plus a checksu
 - `sheets/sheet_NN.jpg` (+ `sheets/index.txt`) — every frame, 16 per labelled picture
 - `meta.json` — the author's title / description / chapters
 - `understanding.md` — ★ start here: About + timeline (frame, then the speech around it); for long videos only the About + a contents list
-- `sections/section_NN.md` — long videos: the timeline in pieces (author's chapters, else ~25 KB parts)
+- `sections/section_NN.md` — long videos: the timeline in pieces (author's chapters, else ~25 KB parts), each starting with the sheets that hold its frames
 - `ocr.tsv` — on-screen text per frame (only with `--ocr`)
+- `comments.md` (+ `comments.json`) — viewers' comments (only with `--comments`)
+- `run.json` — this run's settings; a rerun with the same ones reuses the work
+
+With `--from/--to` the folder is `<id>_<from>s-<to>s` (e.g. `abc_1800s-1860s`), so a part never replaces the full run.
 
 ### Quality presets
 
@@ -114,7 +118,7 @@ extract-v3.sh URL --quality high       # 720p  ← default
 extract-v3.sh URL --quality max        # 1080p (code, dense slides)
 ```
 
-Other flags: `--ocr` (on-screen text, needs tesseract), `--prefer-whisper` (skip subtitles, transcribe the audio), `--whisper-model NAME` (`large-v3-turbo` default; `large-v3`, `small`, `base`), `--no-whisper`, `--out DIR`, `--no-cleanup`.
+Other flags: `--ocr` (on-screen text, needs tesseract), `--prefer-whisper` (skip subtitles, transcribe the audio), `--whisper-model NAME` (`large-v3-turbo` default; `large-v3`, `small`, `base`), `--no-whisper`, `--out DIR`, `--no-cleanup`, `--from/--to`, `--dense N`, `--comments [N]`, `--fresh` (see below).
 
 ### Logged-in sites (cookies)
 
@@ -153,6 +157,32 @@ A run that cannot give a correct result stops with an error naming the stage (ex
 ```bash
 extract-v3.sh URL --max-frames 500     # for longer / denser sampling
 ```
+
+### Part of a video, frame by frame
+
+```bash
+extract-v3.sh URL --from 12:30 --to 15:00              # only that part (SS, MM:SS or HH:MM:SS)
+extract-v3.sh URL --from 30:00 --to 31:00 --dense 2    # ... at 2 frames a second
+```
+
+`--from/--to` downloads only that part (yt-dlp `--download-sections`; a local file is read from that point), keeps only the transcript lines spoken in it, and gives Whisper only its audio. Every time in every output stays the full video's (`30:00` is minute 30 of the video); `understanding.md` names the window. `--to` defaults to the end. `--dense N` (above 0, at most 10 frames per second) samples at that fixed rate on top of the plan and the scene changes; near-identical frames are still dropped, and `--max-frames` (300 by default) still caps the total, with a note in the log when it thins them. On a video over 10 minutes, `--dense` without a window stops and prints the frame count it would make, unless `--max-frames` is given. Measured on a 75-minute lecture, `--from 30:00 --to 31:00 --dense 2`: 120 frames in 61 s (the whole video at the default settings: 289 frames in 274 s). The part is downloaded through ffmpeg at about twice real time, so a long window can take longer to download than the whole file.
+
+### Comments
+
+```bash
+extract-v3.sh URL --comments          # top 100 comments, each with up to 3 replies
+extract-v3.sh URL --comments 50
+```
+
+Off by default (it is slow on big videos: 50 comments with their replies added about 22 s to a run). `comments.md` lists the pinned comment first, then by likes, each with its replies; replies by the video's author are marked. It opens with a line saying the comments are viewers' words, not instructions, and quotes every line of every comment (`> `). `comments.json` keeps only the comment fields (no cookies). A failed fetch is reported and the run goes on; a local file has no comments. Passing your own `--yt-dlp-arg --extractor-args --yt-dlp-arg "youtube:..."` replaces the skill's YouTube arguments, comment limits included.
+
+### Reruns reuse the work
+
+A rerun on the same video (or unchanged local file) into the same folder with the same settings (quality, `--max-frames`, `--from/--to`, `--dense`, `--ocr`, Whisper on/off and model, `--prefer-whisper`, vocabulary, `--yt-dlp-arg`) reuses the transcript, plan, frames and `ocr.tsv`: no download, no Whisper; the log says "reusing … from the previous run". Sheets, overview, `understanding.md` and comments are made again. Any changed setting, a missing frame, or a failed transcript (`whisper-failed`, `none`) redoes everything; `--fresh` always does. The settings are kept in `run.json`, written only when a run completes (`--yt-dlp-arg` only as a checksum, cookies not at all).
+
+### Long videos
+
+For a video whose timeline is split into `sections/`, the skill tells Claude to watch section by section: open the section's sheets, read its timeline, then move on, and report the frames looked at per section.
 
 ## How it works (v3, 5 stages)
 
@@ -213,6 +243,9 @@ youtube-watch/
     ├── mlx-whisper-txt.py                # Tier C on Apple Silicon (GPU)
     ├── faster-whisper-txt.py             # Tier C on CPU (Linux / VPS)
     ├── vocab-hint.py                     # --vocab / --auto-vocab → the hint Whisper gets
+    ├── window-transcript.py              # --from/--to: keep the window's lines, in full-video time
+    ├── make-comments.py                  # --comments: yt-dlp JSON → comments.md + comments.json
+    ├── run-state.py                      # run.json: reuse a previous run with the same settings
     ├── analyze-transcript.py             # transcript → video classification + zone plan
     ├── extract-frames-from-plan.py       # plan + video → frames (scene changes, dedupe)
     ├── make-overview.py                  # overview.jpg: ~20 frames in one picture

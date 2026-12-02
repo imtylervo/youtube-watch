@@ -13,9 +13,13 @@ text without timestamps) and produces a plan describing:
            "sparse" (1 frame / 30s)
   - target_frame_count: rough budget — sum of zones × densities
 
+--window FROM TO plans only that part of the video (whole seconds of the full video): zones
+start at FROM and end at TO, the plan records "window": [FROM, TO], and every rule that depends on
+the length (short clips, the frame budget) uses the window's length.
+
 Usage:
   analyze-transcript.py <transcript.txt> [--out plan.json] [--max-frames N]
-                        [--duration SEC]
+                        [--duration SEC] [--window FROM TO]
 """
 from __future__ import annotations
 
@@ -159,9 +163,9 @@ SHORT_CLIP_EVERY = 5
 
 
 def plan_zones(duration_sec: int, video_type: str, key_moments: list[dict],
-               max_frames: int = 300) -> list[dict]:
-    """Produce a list of zones that the extractor will sample at different
-    densities. Density is captured as `every_sec` — 1 frame every N seconds.
+               max_frames: int = 300, start_sec: int = 0) -> list[dict]:
+    """Produce a list of zones from start_sec to duration_sec that the extractor will
+    sample at different densities. Density is captured as `every_sec` — 1 frame every N seconds.
     """
     # Density profiles per video type (every_sec)
     profile = {
@@ -178,12 +182,12 @@ def plan_zones(duration_sec: int, video_type: str, key_moments: list[dict],
     # Short clips (Shorts, Reddit, TikTok) change picture constantly even when someone narrates
     # all the way through, so a talking-head rate of 1 frame / 30 s saw 3 frames of a 62 s
     # narrated map animation. Under SHORT_CLIP_SEC, sample at least every SHORT_CLIP_EVERY s.
-    if 0 < duration_sec <= SHORT_CLIP_SEC:
+    if 0 < duration_sec - start_sec <= SHORT_CLIP_SEC:
         profile = {k: min(v, SHORT_CLIP_EVERY) for k, v in profile.items()}
 
     # Build dense windows around key moments (±10s)
     DENSE_WINDOW = 10
-    dense_starts = sorted({max(0, m["ts_sec"] - DENSE_WINDOW) for m in key_moments})
+    dense_starts = sorted({max(start_sec, m["ts_sec"] - DENSE_WINDOW) for m in key_moments})
     dense_ranges = []  # list of (start, end)
     for ds in dense_starts:
         de = ds + 2 * DENSE_WINDOW
@@ -195,7 +199,7 @@ def plan_zones(duration_sec: int, video_type: str, key_moments: list[dict],
 
     # Build zone list: alternate normal / dense
     zones = []
-    cursor = 0
+    cursor = start_sec
     for ds, de in dense_ranges:
         if cursor < ds:
             zones.append({"start_sec": cursor, "end_sec": ds,
@@ -233,14 +237,21 @@ def main() -> int:
     p.add_argument("--max-frames", type=positive_int, default=300)
     p.add_argument("--duration", type=float, default=0,
                    help="real video length in seconds (0 = unknown, use the transcript)")
+    p.add_argument("--window", type=int, nargs=2, metavar=("FROM", "TO"),
+                   help="plan only this part (whole seconds of the full video)")
     args = p.parse_args()
     real_duration = int(args.duration)
+    start, stop = args.window or (0, 0)
+    if args.window and not 0 <= start < stop:
+        p.error(f"--window needs 0 <= FROM < TO, not {start} {stop}")
 
     text = Path(args.transcript).read_text(encoding="utf-8", errors="replace")
     lines = parse_transcript(text, real_duration)
-    if not lines and real_duration > 0:
-        sys.stderr.write("⚠ no speech — sampling the whole video evenly\n")
-        zones, total_frames = plan_zones(real_duration, "no-speech", [], args.max_frames)
+    if not lines and (real_duration > 0 or args.window):
+        end = min(stop, real_duration or stop) if args.window else real_duration
+        sys.stderr.write("⚠ no speech — sampling the whole " + ("window" if args.window else "video")
+                         + " evenly\n")
+        zones, total_frames = plan_zones(end, "no-speech", [], args.max_frames, start)
         plan = {"video_type": "no-speech", "duration_sec": real_duration,
                 "transcript_lines": 0, "key_moments_count": 0, "key_moments": [],
                 "tag_counts": {}, "target_frame_count": total_frames, "zones": zones}
@@ -250,9 +261,10 @@ def main() -> int:
                 "key_moments": [], "zones": [], "target_frame_count": 0}
     else:
         duration = max(real_duration, max(ts for ts, _ in lines))
+        end = min(stop, duration) if args.window else duration
         moments, tag_counts = find_key_moments(lines)
-        video_type = classify_video(lines, tag_counts, len(lines), duration)
-        zones, total_frames = plan_zones(duration, video_type, moments, args.max_frames)
+        video_type = classify_video(lines, tag_counts, len(lines), end - start)
+        zones, total_frames = plan_zones(end, video_type, moments, args.max_frames, start)
         plan = {
             "video_type": video_type,
             "duration_sec": duration,
@@ -263,6 +275,8 @@ def main() -> int:
             "target_frame_count": total_frames,
             "zones": zones,
         }
+    if args.window:
+        plan["window"] = [start, stop]
 
     output = json.dumps(plan, ensure_ascii=False, indent=2)
     if args.out == "-":

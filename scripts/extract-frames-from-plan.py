@@ -9,11 +9,18 @@ asks ffmpeg to seek to ts and grab a single frame. On top of the plan it also
     static slide yields one frame — while one new bullet or code line still
     counts as a change and is kept.
 Kept frames are named frame_<NNNN>.jpg in chronological order, plus a companion
-frame_index.txt (name, MM:SS, label) next to the frames directory.
+frame_index.txt (name, MM:SS, label) next to the frames directory. A frame between whole
+seconds (--dense) has a time like 30:00.5.
+
+A plan with "window": [FROM, TO] covers only that part: scene changes are looked for there only.
+Times in the plan and in frame_index.txt are always the full video's; --clip-start S says the
+file begins at second S of the video (a downloaded section starts at FROM; a local file at 0).
+--dense N adds N frames per second over the window (or the whole video), labelled "dense".
 
 Usage:
   extract-frames-from-plan.py <video.mp4> <plan.json> --out-dir <dir>
                               [--max-frames N] [--scene-threshold 0.3]
+                              [--dense N] [--clip-start SEC]
 """
 from __future__ import annotations
 
@@ -46,18 +53,26 @@ CHANGE_HOLD = 2.5
 CHANGE_BACK, CHANGE_AHEAD = 3, 2     # samples at 2 fps: 1.5 s back, 1 s ahead
 
 
-def fmt_ts(sec: int) -> str:
+def fmt_ts(sec: float) -> str:
+    sec = int(sec)
     h = sec // 3600
     m = (sec % 3600) // 60
     s = sec % 60
     return f"{h:02d}:{m:02d}:{s:02d}"
 
 
-def extract_frame(video: Path, ts_sec: int, out_path: Path) -> bool:
-    """ffmpeg seek + single frame. Fast seek (-ss before -i) — accurate for 1-2s."""
+def index_time(ts: float) -> str:
+    """MM:SS (minutes may pass 59), with the fraction only when there is one: 30:00, 30:00.5."""
+    whole, hundredths = divmod(round(ts * 100), 100)
+    frac = f".{hundredths:02d}".rstrip("0") if hundredths else ""
+    return f"{whole // 60:02d}:{whole % 60:02d}{frac}"
+
+
+def extract_frame(video: Path, ts_sec: float, out_path: Path) -> bool:
+    """ffmpeg seek + single frame at a time of the file (seconds, may have a fraction)."""
     cmd = [
         "ffmpeg", "-y", "-loglevel", "error",
-        "-ss", fmt_ts(ts_sec),
+        "-ss", f"{ts_sec:.3f}",
         "-i", str(video),
         "-vframes", "1", "-q:v", "2",
         str(out_path),
@@ -102,13 +117,16 @@ def gradual_changes(frames) -> list[int]:
     return hits
 
 
-def scene_timestamps(video: Path, threshold: float) -> tuple[list[int], list[int]]:
-    """Whole seconds at which the picture changes: (hard cuts, gradual changes).
+def scene_timestamps(video: Path, threshold: float, start: float = 0,
+                     length: float = 0) -> tuple[list[int], list[int]]:
+    """Whole seconds at which the picture changes: (hard cuts, gradual changes), counted from
+    `start` (a time of the file) and looking only `length` seconds far when given.
     One decode: ffmpeg logs the cuts on stderr and streams 2 fps fingerprints on stdout."""
     graph = (f"[0:v]fps=2,split=2[a][b];"
              f"[a]scale=320:-1,select='gt(scene,{threshold})',showinfo,nullsink;"
              f"[b]scale={FP_W}:{FP_H},format=gray[g]")
-    cmd = ["ffmpeg", "-loglevel", "info", "-i", str(video), "-an",
+    span = (["-ss", f"{start:.3f}"] if start > 0 else []) + (["-t", f"{length:.3f}"] if length > 0 else [])
+    cmd = ["ffmpeg", "-loglevel", "info", *span, "-i", str(video), "-an",
            "-filter_complex", graph, "-map", "[g]", "-f", "rawvideo", "-"]
     size = FP_W * FP_H
     with tempfile.TemporaryFile() as log:
@@ -196,7 +214,12 @@ def main() -> int:
     p.add_argument("--out-dir", required=True)
     p.add_argument("--max-frames", type=int, default=0, help="0 = no cap")
     p.add_argument("--scene-threshold", type=float, default=0.3)
+    p.add_argument("--dense", type=float, default=0, help="frames per second on top of the plan (0 = off)")
+    p.add_argument("--clip-start", type=float, default=0,
+                   help="second of the full video at which this file begins")
     args = p.parse_args()
+    if args.dense < 0 or args.clip_start < 0:
+        p.error("--dense and --clip-start must not be negative")
 
     video = Path(args.video)
     if not video.exists():
@@ -211,6 +234,9 @@ def main() -> int:
 
     duration = plan.get("duration_sec", 0)
     zones = plan.get("zones", [])
+    win_start, win_end = plan.get("window") or (0, duration)
+    if duration:
+        win_end = min(win_end, duration)
     sys.stderr.write(f"→ video: {video.name}\n")
     sys.stderr.write(f"→ video_type: {plan.get('video_type')}\n")
     sys.stderr.write(f"→ duration: {fmt_ts(duration)}\n")
@@ -218,28 +244,43 @@ def main() -> int:
     sys.stderr.write(f"→ target frame budget: {plan.get('target_frame_count')}\n")
 
     # Candidate timestamps: plan zones, then scene changes (which win the label).
-    cuts, gradual = scene_timestamps(video, args.scene_threshold)
+    # ffmpeg counts the scan from where it starts reading: add that back to get video times.
+    cuts, gradual = scene_timestamps(video, args.scene_threshold, win_start - args.clip_start,
+                                     (win_end - win_start) if plan.get("window") else 0)
+    cuts = [t + win_start for t in cuts] if plan.get("window") else cuts
+    gradual = [t + win_start for t in gradual] if plan.get("window") else gradual
     # a picture settling just after a hard cut is that cut, already kept
     gradual = [t for t in gradual if all(abs(t - c) > SCENE_BURST_GAP - 1 for c in cuts)]
     scenes = sorted(set(cuts) | set(gradual))
     sys.stderr.write(f"→ scene changes detected: {len(scenes)} ({len(cuts)} cuts, {len(gradual)} gradual)\n")
-    zones = boost_for_visual(zones, scenes, duration)
-    cands: dict[int, str] = {}
+    zones = boost_for_visual(zones, scenes, win_end - win_start)
+    cands: dict[float, str] = {}
     for z in zones:
         every = max(1, z["every_sec"])
         ts = z["start_sec"]
         while ts < z["end_sec"]:
             cands[ts] = z.get("density", "normal")
             ts += every
+    grid = 0
+    if args.dense > 0:
+        step, k = 1 / args.dense, 0
+        while win_start + k * step < win_end:
+            ts = round(win_start + k * step, 3)
+            cands[int(ts) if ts == int(ts) else ts] = "dense"
+            k += 1
+        grid = k
     for ts in gradual:
-        if duration and ts >= duration:
+        if (win_end and ts >= win_end) or ts < win_start:
             continue
         if cands.get(ts) != "dense":
             cands[ts] = "gradual"
     for ts in cuts:
-        if duration and ts >= duration:
+        if (win_end and ts >= win_end) or ts < win_start:
             continue
         cands[ts] = "scene"
+    if grid and 0 < args.max_frames < len(cands):
+        sys.stderr.write(f"⚠ --dense {args.dense:g} asks for {len(cands)} frames; thinned to --max-frames "
+                         f"{args.max_frames} (raise --max-frames, or shorten --from/--to, to keep them all)\n")
     cands = cap_to_budget(cands, args.max_frames)
     timestamps = sorted(cands)
     sys.stderr.write(f"→ extracting {len(timestamps)} candidate frames…\n")
@@ -249,7 +290,7 @@ def main() -> int:
     last_fp: bytes | None = None
     tmp_path = out_dir / "_candidate.jpg"
     for i, ts in enumerate(timestamps, 1):
-        if not extract_frame(video, ts, tmp_path):
+        if not extract_frame(video, ts - args.clip_start, tmp_path):
             failed += 1
         else:
             fp = fingerprint(tmp_path)
@@ -259,7 +300,7 @@ def main() -> int:
                 name = f"frame_{len(index_lines) + 1:04d}.jpg"
                 tmp_path.replace(out_dir / name)
                 label = "scene" if cands[ts] == "gradual" else cands[ts]
-                index_lines.append(f"{name}\t{ts // 60:02d}:{ts % 60:02d}\t{label}")
+                index_lines.append(f"{name}\t{index_time(ts)}\t{label}")
                 last_fp = fp
         if i % 50 == 0:
             sys.stderr.write(f"  {i}/{len(timestamps)} done\n")

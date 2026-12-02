@@ -13,7 +13,10 @@ captions get wrong.
 A long timeline is split so it can be read piece by piece: understanding.md then holds
 the header, the About section and a contents list, and the timeline itself is written
 to <workdir>/sections/section_NN.md (the author's chapters if there are any, else parts
-of a bounded size).
+of a bounded size). Each section names the frame sheets (sheets/index.txt) that hold its
+frames, so one section can be watched fully (pictures and speech) before the next.
+
+Frame times may have a fraction (30:00.5, from --dense); they are shown as written.
 
 Usage: build-understanding.py <workdir> [--header header.md] [--meta meta.json]
        (markdown on stdout)
@@ -34,8 +37,10 @@ CHAPTER_MAX = 38000      # an author's chapter is kept whole up to this size
 OPENING_CHARS = 150      # how much of a section's first words the contents list quotes
 
 
-def fmt(sec: int) -> str:
-    return f"{sec // 60:02d}:{sec % 60:02d}"
+def fmt(sec: float) -> str:
+    whole, hundredths = divmod(round(sec * 100), 100)
+    frac = f".{hundredths:02d}".rstrip("0") if hundredths else ""
+    return f"{whole // 60:02d}:{whole % 60:02d}{frac}"
 
 
 def parse_transcript(text: str) -> list[tuple[int, str]]:
@@ -55,17 +60,18 @@ def parse_transcript(text: str) -> list[tuple[int, str]]:
     return out
 
 
-def parse_index(text: str) -> list[tuple[str, int, str]]:
+def parse_index(text: str) -> list[tuple[str, float, str]]:
     frames = []
     for line in text.splitlines():
         parts = line.split("\t")
         if len(parts) < 2:
             continue
-        m = re.match(r"^(\d+):(\d{2})$", parts[1])
+        m = re.match(r"^(\d+):(\d{2}(?:\.\d+)?)$", parts[1])
         if not m:
             continue
         label = parts[2] if len(parts) > 2 else ""
-        frames.append((parts[0], int(m.group(1)) * 60 + int(m.group(2)), label))
+        sec = float(m.group(2))
+        frames.append((parts[0], int(m.group(1)) * 60 + (int(sec) if sec == int(sec) else sec), label))
     return sorted(frames, key=lambda f: f[1])
 
 
@@ -129,10 +135,33 @@ def render_overview(workdir: Path) -> list[str]:
             "It is only a first glance: it does not replace looking at the frames.", ""]
 
 
+def sheet_rows(workdir: Path) -> list[list[str]]:
+    """sheets/index.txt rows (name, first-last frame number, times) whose picture exists."""
+    rows = [l.split("\t") for l in read(workdir / "sheets" / "index.txt").splitlines()]
+    return [r for r in rows if len(r) == 3 and (workdir / "sheets" / r[0]).exists()
+            and re.fullmatch(r"\d+-\d+", r[1])]
+
+
+def frame_number(name: str) -> int:
+    m = re.search(r"(\d+)", name)
+    return int(m.group(1)) if m else -1
+
+
+def sheets_for(rows: list[list[str]], blocks: list["Block"]) -> list[str]:
+    """Names of the sheets that hold any of these frames."""
+    nums = [frame_number(b.name) for b in blocks]
+    lo, hi = min(nums), max(nums)
+    out = []
+    for name, span, _ in rows:
+        first, last = (int(x) for x in span.split("-"))
+        if first <= hi and last >= lo:
+            out.append(name)
+    return out
+
+
 def render_sheets(workdir: Path) -> list[str]:
     """List sheets/sheet_NN.jpg (made by make-sheets.py): every frame, 16 per picture."""
-    rows = [l.split("\t") for l in read(workdir / "sheets" / "index.txt").splitlines()]
-    rows = [r for r in rows if len(r) == 3 and (workdir / "sheets" / r[0]).exists()]
+    rows = sheet_rows(workdir)
     if not rows:
         return []
     total = sum(len(r[2].split()) for r in rows)
@@ -241,14 +270,25 @@ def build(workdir: Path, header: str, meta: dict | None) -> tuple[str, dict[str,
 
     out += ["## Contents", "",
             "The timeline is long, so it is split into sections. Read this list, then open only "
-            "the section file(s) you need; each is a frame → speech timeline.", ""]
+            "the section file(s) you need; each is a frame → speech timeline. To watch a long video, "
+            "go section by section: open the section's sheets, then read its timeline, then move on.", ""]
+    rows = sheet_rows(workdir)
     for k, s in enumerate(sectionize(blocks, chapters_of(meta)), 1):
         name = f"section_{k:02d}.md"
         start, end = s["blocks"][0].ts, max(b.end for b in s["blocks"])
-        sections[name] = (f"# {s['title']} [{fmt(start)}–{fmt(end)}]\n\n"
+        sheets = sheets_for(rows, s["blocks"]) if rows else []
+        first, last = s["blocks"][0].name, s["blocks"][-1].name
+        sheet_line = (f"**Sheets for this section:** {', '.join(f'`sheets/{n}`' for n in sheets)} "
+                      f"(its frames are {first}–{last}; a sheet may also hold frames of the next or "
+                      "previous section). Open them all, then read the timeline below.\n\n"
+                      if sheets else "")
+        sections[name] = (f"# {s['title']} [{fmt(start)}–{fmt(end)}]\n\n" + sheet_line
                           + "\n".join(b.text for b in s["blocks"]))
+        nums = [f"{frame_number(n):02d}" for n in sheets]
+        on_sheets = (f", sheets {nums[0]}–{nums[-1]}" if len(nums) > 1
+                     else f", sheet {nums[0]}" if nums else "")
         out.append(f"- [{fmt(start)}–{fmt(end)}] **{s['title']}** → `sections/{name}` "
-                   f"({len(s['blocks'])} frames) — opens: “{opening_words(s['blocks'])}”")
+                   f"({len(s['blocks'])} frames{on_sheets}) — opens: “{opening_words(s['blocks'])}”")
     out.append("")
     return "\n".join(out), sections
 
