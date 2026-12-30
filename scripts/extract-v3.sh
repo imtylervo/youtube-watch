@@ -6,7 +6,8 @@
 #   Stage 2: Transcript via 3-tier fallback
 #            Tier A: youtube-transcript-api (instant)
 #            Tier B: yt-dlp --write-auto-subs (fast)
-#            Tier C: local Whisper (mlx-whisper on Apple Silicon, else faster-whisper)
+#            Tier C: tinyasr when installed for the language, else local Whisper
+#                    (mlx-whisper on Apple Silicon, else faster-whisper)
 #   Stage 3: analyze-transcript.py reads transcript →
 #            classifies video type + emits frame extraction plan JSON
 #   Stage 4: yt-dlp pulls video at chosen res, then
@@ -22,7 +23,8 @@
 #   --max-frames N                 Hard cap on frames (default: 300)
 #   --no-whisper                   Skip Whisper Tier C (rely on YouTube subs only)
 #   --prefer-whisper               Skip subtitles, transcribe the audio with Whisper
-#   --whisper-model NAME           large-v3-turbo | large-v3 | small | base (default: large-v3-turbo)
+#   --whisper-model NAME           large-v3-turbo | large-v3 | small | base (default: large-v3-turbo);
+#                                  given explicitly, Whisper is used even when tinyasr is installed
 #   --ocr                          Read on-screen text from frames (needs tesseract)
 #   --out DIR                      Output directory (default $HOME/.cache/yt-watch/<id>). Refused when
 #                                  it already holds files and was not made by this script.
@@ -52,7 +54,7 @@
 #
 # Outputs in OUT_DIR (after cleanup):
 #   transcript.txt          — MM:SS / HH:MM:SS  text
-#   transcript.source       — youtube-api | yt-dlp-vtt | <mlx|faster>-whisper-<model>[+vocab|+auto-vocab] | none
+#   transcript.source       — youtube-api | yt-dlp-vtt | tinyasr | <mlx|faster>-whisper-<model> [+vocab|+auto-vocab] | none
 #   plan.json               — video classification + extraction zones
 #   frames/frame_NNNN.jpg   — extracted frames per plan
 #   overview.jpg            — ~20 frames spread over the video in one picture (+ overview.txt times)
@@ -729,18 +731,28 @@ if [[ "$REUSE" == "0" && -n "$TRANSCRIPT_TIER" && "$WANT_WHISPER" == "1" && "$PR
   fi
 fi
 
-# Tier C: local Whisper STT (download audio first). mlx-whisper on Apple Silicon when the
+# Tier C: local speech recognition (download audio first). tinyasr when tinyasr-txt/install.sh was run
+# and has the video's language (small and fast on a CPU); if it fails, or --whisper-model asks for
+# Whisper, then local Whisper: mlx-whisper on Apple Silicon when the
 # model is already downloaded (GPU, ~25x faster than faster-whisper on CPU, same accuracy
 # on a Vietnamese vlog), else faster-whisper (CPU; the VPS setup). Both use Silero VAD.
 # whisper.cpp was dropped in 3.5.0: 43% word error on that vlog, invented lines over music.
 if [[ -z "$TRANSCRIPT_TIER" ]] && [[ "$WANT_WHISPER" == "1" ]]; then
-  USE_MLX=0; USE_FW=0
+  USE_MLX=0; USE_FW=0; USE_TINYASR=0
+  TINYASR_DIR="${YTW_TINYASR_DIR:-$HOME/.local/share/youtube-watch/tinyasr}"
+  TINYASR_LANG=(); [[ "$VIDEO_LANG" != "NA" ]] && TINYASR_LANG=(--lang "$VIDEO_LANG")
+  if [[ "$WHISPER_MODEL_SET" == "0" && -x "$TINYASR_DIR/bin/tinyasr-txt" ]]; then
+    "$TINYASR_DIR/bin/tinyasr-txt" --check --models "$TINYASR_DIR" \
+        ${TINYASR_LANG[@]+"${TINYASR_LANG[@]}"} 2>/dev/null && USE_TINYASR=1
+  fi
   run_py "$SCRIPT_DIR/mlx-whisper-txt.py" --check --model "$WHISPER_MODEL" 2>/dev/null && USE_MLX=1
   has_module faster_whisper && USE_FW=1
-  if [[ "$USE_MLX" == "0" && "$USE_FW" == "0" ]]; then
-    echo "⚠ no local Whisper — skipping Tier C (install requirements.txt into the skill's .venv)"
+  if [[ "$USE_MLX" == "0" && "$USE_FW" == "0" && "$USE_TINYASR" == "0" ]]; then
+    echo "⚠ no local Whisper — skipping Tier C (run tinyasr-txt/install.sh, or install requirements.txt into the skill's .venv)"
   else
-    if [[ "$USE_MLX" == "1" ]]; then
+    if [[ "$USE_TINYASR" == "1" ]]; then
+      echo "→ Tier C: tinyasr…"
+    elif [[ "$USE_MLX" == "1" ]]; then
       echo "→ Tier C: mlx-whisper ($WHISPER_MODEL)…"
     else
       echo "→ Tier C: faster-whisper ($WHISPER_MODEL)…"
@@ -784,7 +796,18 @@ if [[ -z "$TRANSCRIPT_TIER" ]] && [[ "$WANT_WHISPER" == "1" ]]; then
       echo "⚠ no audio track could be read (see $OUT/ffmpeg.log) — skipping Tier C" >&2
     else
       FW_LANG=(); [[ "$VIDEO_LANG" != "NA" ]] && FW_LANG=(--lang "$VIDEO_LANG")
-      if [[ "$USE_MLX" == "1" ]]; then
+      if [[ "$USE_TINYASR" == "1" ]]; then
+        "$TINYASR_DIR/bin/tinyasr-txt" "$AUDIO_WAV" --models "$TINYASR_DIR" \
+            ${TINYASR_LANG[@]+"${TINYASR_LANG[@]}"} ${HINT_ARG[@]+"${HINT_ARG[@]}"} --out "$OUT/whisper-out.fw.txt" 2>&1 | tail -3 >&2
+        WHISPER_STATUS=${PIPESTATUS[0]}
+        if [[ "$WHISPER_STATUS" != "0" ]] && [[ "$USE_MLX" == "1" || "$USE_FW" == "1" ]]; then
+          echo "⚠ tinyasr failed (exit $WHISPER_STATUS) — trying Whisper ($WHISPER_MODEL)…" >&2
+          USE_TINYASR=0
+        fi
+      fi
+      if [[ "$USE_TINYASR" == "1" ]]; then
+        :   # transcribed (or failed with no Whisper to fall back on)
+      elif [[ "$USE_MLX" == "1" ]]; then
         run_py "$SCRIPT_DIR/mlx-whisper-txt.py" "$AUDIO_WAV" --model "$WHISPER_MODEL" \
             ${FW_LANG[@]+"${FW_LANG[@]}"} ${HINT_ARG[@]+"${HINT_ARG[@]}"} --out "$OUT/whisper-out.fw.txt" 2>&1 | grep -v "Fetching" | tail -3 >&2
         WHISPER_STATUS=${PIPESTATUS[0]}
@@ -825,6 +848,8 @@ if [[ -z "$TRANSCRIPT_TIER" ]] && [[ "$WANT_WHISPER" == "1" ]]; then
       fi
     fi
     FW_NAME="faster-whisper"; [[ "$USE_MLX" == "1" ]] && FW_NAME="mlx-whisper"
+    FW_TIER="$FW_NAME-$WHISPER_MODEL"
+    [[ "$USE_TINYASR" == "1" ]] && FW_NAME="tinyasr" && FW_TIER="tinyasr"
     # The Whisper scripts write their file only after a complete run, so a crash (out of memory,
     # Ctrl-C) leaves no file and a non-zero status: a failure, never "no speech" or a cut transcript.
     if [[ -n "$WHISPER_STATUS" && "$WHISPER_STATUS" != "0" ]]; then
@@ -838,12 +863,12 @@ if [[ -z "$TRANSCRIPT_TIER" ]] && [[ "$WANT_WHISPER" == "1" ]]; then
       cp "$OUT/whisper-out.fw.txt" "$TRANSCRIPT_TXT"
       trim_to_window "$TRANSCRIPT_TXT" "$FROM_SEC"
       LINES=$(wc -l < "$TRANSCRIPT_TXT" 2>/dev/null | tr -d ' ' || echo 0)
-      echo "→ transcript:      $TRANSCRIPT_TXT ($LINES lines via $FW_NAME $WHISPER_MODEL)"
-      TRANSCRIPT_TIER="$FW_NAME-$WHISPER_MODEL$HINT_TAG"
+      echo "→ transcript:      $TRANSCRIPT_TXT ($LINES lines via $FW_TIER)"
+      TRANSCRIPT_TIER="$FW_TIER$HINT_TAG"
     fi
     # On music-only audio Whisper writes *music* tags or invents a stock phrase
     # ("We'll be right back"). The same check as for subtitles catches both.
-    if [[ "$TRANSCRIPT_TIER" == *whisper-* ]] && \
+    if [[ "$TRANSCRIPT_TIER" == *whisper-* || "$TRANSCRIPT_TIER" == tinyasr* ]] && \
        ! WHY=$(run_py "$SCRIPT_DIR/transcript-quality.py" "$TRANSCRIPT_TXT" --duration "$CHECK_DURATION"); then
       echo "⚠ Whisper heard no real speech ($WHY) — treating the video as music/sound only"
       mv "$TRANSCRIPT_TXT" "$OUT/transcript.whisper-rejected.txt"

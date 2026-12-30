@@ -55,7 +55,10 @@ brew install yt-dlp ffmpeg
 # Optional — for faster transcripts on captioned videos (Tier A)
 pip install --user youtube-transcript-api
 
-# Optional — Whisper fallback for videos without (usable) captions (Tier C)
+# Optional — speech recognition for videos without (usable) captions (Tier C)
+# Light, for a CPU-only machine: tinyasr (needs git and cargo; Vietnamese + English/Russian/Ukrainian packs, ~80 MB)
+tinyasr-txt/install.sh            # other languages: tinyasr-txt/install.sh vi en-ru-uk ja ...
+# Or Whisper, which also takes over when tinyasr has no pack for the language
 # Preferred: the skill's own venv (mlx-whisper on Apple Silicon, faster-whisper elsewhere)
 uv venv --python 3.11 ~/.claude/skills/youtube-watch/.venv
 uv pip install --python ~/.claude/skills/youtube-watch/.venv/bin/python -r requirements.txt
@@ -94,7 +97,7 @@ A link copied from a playlist (`watch?v=X&list=...`) watches video X only.
 
 Output in `~/.cache/yt-watch/<video-id>/` (a local file: its name plus a checksum of its full path, e.g. `talk-1a2b3c4d`; an id from another site that held other characters, or was longer than 80, also gets such a checksum):
 - `transcript.txt` — `MM:SS  text` timeline
-- `transcript.source` — which tier won (`youtube-api` / `yt-dlp-vtt` / `mlx-whisper-<model>` / `faster-whisper-<model>` / `none`, or `whisper-failed` when Whisper crashed). A Whisper transcript made with a vocabulary hint ends in `+vocab` (from `--vocab`) or `+auto-vocab`
+- `transcript.source` — which tier won (`youtube-api` / `yt-dlp-vtt` / `tinyasr` / `mlx-whisper-<model>` / `faster-whisper-<model>` / `none`, or `whisper-failed` when Whisper crashed). A Whisper transcript made with a vocabulary hint ends in `+vocab` (from `--vocab`) or `+auto-vocab`
 - `plan.json` — video classification + frame extraction zones
 - `frames/frame_NNNN.jpg` — smart-sampled frames
 - `frame_index.txt` — frame → timestamp + label (`normal` / `dense` / `scene`)
@@ -208,7 +211,7 @@ Stage 2: 3-tier transcript fallback
   Tier A: youtube-transcript-api — instant when the video has captions
   Tier B: yt-dlp --write-auto-subs — 10-30s, covers most others (the video's own
           language, rolling captions de-duplicated)
-  Tier C: local Whisper (mlx-whisper, else faster-whisper) — only when A+B fail OR the subtitles look unreliable
+  Tier C: tinyasr if installed for the language, else local Whisper (mlx-whisper, faster-whisper) — only when A+B fail OR the subtitles look unreliable
           (empty, mostly [Music], < 15 words/min; Chinese/Japanese/Thai: 2 characters = 1 word);
           keeps the subtitles if Whisper also fails. Livestreams without captions, private videos, etc.
           A Whisper crash is marked whisper-failed, never "no speech"
@@ -250,6 +253,7 @@ youtube-watch/
 ├── requirements.txt                      # optional Python packages for the skill's .venv
 ├── yt-watch.env.example                  # proxy template (copy to ~/.config/yt-watch.env)
 ├── references/vps-setup.md               # Linux / VPS setup and proxy
+├── tinyasr-txt/                          # Tier C with tinyasr: small Rust program + install.sh
 └── scripts/
     ├── extract-v3.sh                     # ★ entry point
     ├── get-transcript.py                 # youtube-transcript-api wrapper (Tier A)
@@ -285,6 +289,7 @@ Issues and pull requests are welcome. Before sending a PR:
 
 - yt-dlp, ffmpeg, Tesseract, Pillow — the heavy lifters.
 - mlx-whisper (Apple) and faster-whisper (SYSTRAN) — local STT fallback.
+- tinyasr by Dmytro Karaush (Apache-2.0) — the light local STT.
 - youtube-transcript-api by jdepoix — Tier A speed wins.
 - The 6 prior-art repos that informed v3's design: `bradautomates/claude-video`, `jordanrendric/claude-video-vision`, `0xchamin/mcptube`, `destinyfrancis/openclaw-knowledge-distiller`, `thoughtpunch/claudetube`, `michalparkola/tapestry-skills`.
 

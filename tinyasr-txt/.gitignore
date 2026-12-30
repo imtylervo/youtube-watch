@@ -1,0 +1,3 @@
+# the tinyasr library fetched by install.sh, and Rust build output
+/tinyasr/
+/target/

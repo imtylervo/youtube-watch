@@ -2,6 +2,17 @@
 
 Versions follow [semver](https://semver.org): major = breaking CLI or output change, minor = new feature, patch = fix. The current version is in `VERSION`; each release has a git tag `vX.Y.Z`.
 
+## 4.6.0 (2026-12-31)
+
+Light speech recognition for machines without a GPU.
+
+- New: Tier C uses [tinyasr](https://github.com/dkaraush/tinyasr) when it is installed and has a pack for the video's language. `tinyasr-txt/install.sh` builds a small Rust program and installs the Vietnamese and English/Russian/Ukrainian packs (other packs by name) in `~/.local/share/youtube-watch/tinyasr`. Optional: without it nothing changes.
+- Whisper takes over when tinyasr fails or has no pack for the language, and is used when `--whisper-model` is given. `transcript.source` is `tinyasr` (`+vocab` / `+auto-vocab` with a hint).
+- When the language is unknown (a local file), it is detected among all languages, so speech without a pack goes to Whisper and is not transcribed in the wrong language.
+- Measured on a 4-core ARM VPS: a 21-minute Vietnamese video in 55 s with about 250 MB of RAM. On 40 Vietnamese FLEURS clips 5.9% word error, against 8.4% for faster-whisper `large-v3-turbo` (int8). A small sample of read sentences, not a benchmark.
+- `--vocab "Claude, Claude Code"` cut "cloud" written for "Claude" in that video from 18 to 3.
+- Docs: `--from/--to` on a link does not work through an HTTPS proxy (ffmpeg downloads the part and gets a 403).
+
 ## 4.5.1 (2026-12-02)
 
 - Fix: with `--cookies-from-browser`, the temporary cookie file (every cookie the browser profile holds) stayed in `~/.cache/yt-watch/.cookies.*` when a run was killed outright (SIGKILL, power loss), since only a normal exit or Ctrl-C / SIGTERM deleted it. Each jar folder now records its run's process id, and every run deletes jar folders whose run is gone, or that have no id and are over a day old. A jar of a run still going is kept.

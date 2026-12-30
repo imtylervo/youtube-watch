@@ -16,7 +16,10 @@ sudo apt-get install -y ffmpeg          # required (frames, overview.jpg); >= 5.
 # If pip is missing:  curl -fsSL https://bootstrap.pypa.io/get-pip.py | python3 - --user --break-system-packages
 python3 -m pip install --user --break-system-packages \
     yt-dlp youtube-transcript-api requests curl_cffi pysocks
-# Audio fallback (faster-whisper, the only Tier C on Linux): install into the skill's own venv
+# Audio fallback, light: tinyasr (needs git and cargo). Measured on a 4-core ARM VPS: a 21-min
+# Vietnamese video in 55 s with about 250 MB of RAM.
+#   tinyasr-txt/install.sh
+# Audio fallback with Whisper (more languages, much slower on a CPU): install into the skill's own venv
 #   python3 -m venv .venv && .venv/bin/pip install -r requirements.txt yt-dlp requests curl_cffi pysocks
 #   (the large-v3-turbo model, ~1.6 GB, downloads on first use; --whisper-model small is lighter on a CPU-only VPS)
 # YouTube also needs a JavaScript runtime for yt-dlp: deno, or node (the script passes --js-runtimes node when only node exists).
@@ -86,8 +89,10 @@ python3 -m unittest discover tests
 
 ## Notes
 
-- Without faster-whisper in the skill's `.venv` there is no audio fallback: the script says
-  so and works from subtitles only.
+- Without tinyasr and without faster-whisper in the skill's `.venv` there is no audio fallback: the
+  script says so and works from subtitles only.
+- `--from/--to` on a link does not work through an HTTPS proxy: ffmpeg downloads the part itself and
+  cannot use such a proxy, so YouTube answers 403. Watch the whole video instead.
 
 - Credentials live only in `~/.config/yt-watch.env` (chmod 600), outside this
   repo. Never commit them. `yt-watch.env` is gitignored.

@@ -1,0 +1,24 @@
+[package]
+name = "tinyasr-txt"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Transcribe a WAV with tinyasr into the transcript.txt lines of youtube-watch"
+publish = false
+
+[dependencies]
+anyhow = "1"
+tinyasr = { path = "tinyasr" } # fetched by install.sh at a pinned commit
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "warn"
+missing_errors_doc = "allow" # a binary has no API readers
+
+[profile.release]
+strip = true
+lto = "thin"
+codegen-units = 1
